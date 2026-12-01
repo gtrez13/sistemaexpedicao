@@ -1179,19 +1179,29 @@ def _tem_lote(it) -> bool:
     return bool(str(it.get("lote") or "").strip()) or bool(str(it.get("serie") or "").strip())
 
 
+def _set_col(sets, args, col, val):
+    """Põe col=? no UPDATE trocando uma atribuição anterior da mesma coluna (Postgres recusa a coluna repetida)."""
+    for i, sdef in enumerate(sets):
+        if sdef.split("=", 1)[0].strip() == col:
+            sets[i] = f"{col}=?"; args[i] = val
+            return
+    sets.append(f"{col}=?"); args.append(val)
+
+
 def _lote_serie_sets(d, sets, args):
     """Campos lote/série/validade/indeterminada vindos da tela -> SETs do UPDATE. Série sem lote vira o lote (o Bling e a
-    etiqueta usam o lote como identificador). Validade digitada desliga 'indeterminada' e vice-versa."""
+    etiqueta usam o lote como identificador). Validade digitada desliga 'indeterminada' e vice-versa.
+    01/12: sem repetir coluna no UPDATE (série + 'sem lote / não vence' não gravava)."""
     if d.get("serie") is not None and "serie" in d:
         sr = str(d["serie"] or "").strip()[:60] or None
-        sets.append("serie=?"); args.append(sr)
+        _set_col(sets, args, "serie", sr)
         if sr and not str(d.get("lote") or "").strip():
-            sets.append("lote=?"); args.append(sr)
+            _set_col(sets, args, "lote", sr)
     if d.get("validade_indet") in (1, True, "1", "true"):
-        sets.append("validade_indet=?"); args.append("1")
-        sets.append("validade=?"); args.append(None)
+        _set_col(sets, args, "validade_indet", "1")
+        _set_col(sets, args, "validade", None)
     elif d.get("validade"):
-        sets.append("validade_indet=?"); args.append(None)
+        _set_col(sets, args, "validade_indet", None)
 
 
 def _item_resp(c, iid):
