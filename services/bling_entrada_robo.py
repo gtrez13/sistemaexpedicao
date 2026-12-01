@@ -326,10 +326,13 @@ def _escolher_loja(page, passo=print, forcar=False):
             except Exception:
                 continue
             textos.append((i, t))
-        for m in marcas:
-            for i, t in textos:
-                if m and m in t.upper() and "TODAS" not in t.upper():
-                    ops.nth(i).click(timeout=5000); return t
+        # nome exato primeiro, depois "começa com", depois "contém" (BLING_LOJA_NOME=MEDICAL DANTAS não pode cair em
+        # "FULL MERCADO LIVRE MEDICAL DANTAS")
+        for teste in (lambda t, m: t.upper().strip() == m, lambda t, m: t.upper().strip().startswith(m), lambda t, m: m in t.upper()):
+            for m in marcas:
+                for i, t in textos:
+                    if m and teste(t, m) and "TODAS" not in t.upper():
+                        ops.nth(i).click(timeout=5000); return t
         for i, t in textos:
             tu = t.upper()
             if t and len(t) < 60 and "TODAS" not in tu and "NENHUM" not in tu and "FILTRAR" not in tu and "LIMPAR" not in tu:
