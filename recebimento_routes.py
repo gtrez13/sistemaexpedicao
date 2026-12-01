@@ -1341,7 +1341,7 @@ def _bipar_etq(c, nid, nota, sku, lote, cod):
     novo = _item_resp(c, e["item_id"])
     falta = novo["qtd_nf"] - novo["qtd_conferida"]
     return {"success": True, "item": novo, "falta": falta, "excedeu": falta < 0, "mult": int(e["mult"] or 1), "codigo": cod,
-            "precisa_lote": EXIGIR_LOTE and not (_tem_lote(novo) and _tem_validade(novo))}, 200
+            "precisa_lote": EXIGIR_LOTE and not _indeterminada(novo) and not (_tem_lote(novo) and _tem_validade(novo))}, 200
 
 
 @recebimento_routes.post("/recebimento/notas/<int:nid>/bipar")
@@ -1390,7 +1390,7 @@ def bipar(nid):
     _num_bip(novo)
     falta = novo["qtd_nf"] - novo["qtd_conferida"]
     return jsonify({"success": True, "item": novo, "falta": falta, "excedeu": falta < 0,
-                    "precisa_lote": EXIGIR_LOTE and not (_tem_lote(novo) and _tem_validade(novo))})
+                    "precisa_lote": EXIGIR_LOTE and not _indeterminada(novo) and not (_tem_lote(novo) and _tem_validade(novo))})
 
 
 # ───────────────────────── rastreio da unidade (Biel 18/11) ─────────────────────────
