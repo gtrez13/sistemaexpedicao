@@ -2,6 +2,7 @@
 
   venv/bin/python -u usuarios_wms.py --lista
   venv/bin/python -u usuarios_wms.py --senha marcio nathaniel
+  venv/bin/python -u usuarios_wms.py --senha sharon --nova "SenhaQueVoceEscolheu"   (senha escolhida, em vez de gerada)
   venv/bin/python -u usuarios_wms.py --renomear "jucie silva" --nome "Eduardo Inacio Vicentine de Oliveira" --usuario eduardo --senha [--email x@y]
   venv/bin/python -u usuarios_wms.py --desfazer usuarios_bak_<data>.json
 
@@ -150,14 +151,20 @@ with db_session() as c:
     if a[0] == "--senha" or "--senha" in a:
         gerar, conferir, esquema = esquema_hash(c, T)
     if a[0] == "--senha":
-        for quem in [x for x in a[1:] if not x.startswith("--")]:
+        fixa = arg("--nova")
+        nomes = [x for x in a[1:] if not x.startswith("--") and x != fixa]
+        if fixa is not None and len(nomes) != 1:
+            sys.exit("--nova serve para UM usuário por vez.")
+        if fixa is not None and len(fixa) < 8:
+            sys.exit("--nova: senha curta demais (mínimo 8).")
+        for quem in nomes:
             ach = achar(c, T, quem)
             if len(ach) != 1:
                 print(f"'{quem}': {'nenhum usuário' if not ach else 'mais de um'} — não mexi. Candidatos:")
                 for r in ach:
                     print("   " + linha(T, r))
                 continue
-            s = nova_senha()
+            s = fixa if fixa is not None else nova_senha()
             alvos.append((ach[0], {T["senha"]: gerar(s)}, s))
     elif a[0] == "--renomear":
         ach = achar(c, T, a[1])
