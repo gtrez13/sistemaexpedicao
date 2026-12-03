@@ -46,6 +46,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import logging
+import queue as _queue
 import threading
 import time
 
@@ -58,6 +60,7 @@ except ImportError:                   # pragma: no cover
     from db.database import db_session
 
 PG = bool(os.environ.get("DATABASE_URL"))
+_LOG = logging.getLogger("gunicorn.error")
 _ok_tab = False
 _lk = threading.Lock()
 _conferindo = set()
@@ -1859,7 +1862,17 @@ def registrar(bp):
     # ─────────────── Inventário por SCANNER (Biel 03/12 10:12): "pega qualquer produto, bipa, e o sistema começa a bater
     # aquele em diante até eu dizer terminei; aí bate no Bling: bateu fica verde, não bateu fica vermelho e vai pra divergente".
     # Sem lista, sem mapa, sem carregar nada antes. Uma rodada só: não bateu = divergência aberta na hora.
+    _tab_ok = {"ok": False}
+
     def _tab_scan(c):
+        if _tab_ok["ok"]:
+            return
+        _tab_scan_criar(c)
+        _tab_ok["ok"] = True
+
+    def _tab_scan_criar(c):
+        if PG:
+            c.execute("SET LOCAL lock_timeout = '4s'")   # nunca fica preso esperando trava (lição da queda de 03/12 9:34)
         pk = "BIGSERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
         c.execute(f"""CREATE TABLE IF NOT EXISTS inv_scan (id {pk}, dia TEXT, sku TEXT, sku_key TEXT, nome TEXT, qtd DOUBLE PRECISION,
             bling DOUBLE PRECISION, separados DOUBLE PRECISION, bate INTEGER, div_id BIGINT, msg TEXT, porta_palet INTEGER, posicao INTEGER,
@@ -1881,6 +1894,21 @@ def registrar(bp):
             c.execute("ALTER TABLE inv_scan ADD COLUMN sem_etq INTEGER")
             c.execute("ALTER TABLE inv_scan ADD COLUMN etiquetado_em BIGINT")
             c.execute("ALTER TABLE inv_scan ADD COLUMN etiquetado_por TEXT")
+        # uid: código único que o celular gera para cada contagem -> reenviar nunca conta 2 vezes (Biel 03/12)
+        if PG:
+            tem = c.execute("SELECT 1 FROM information_schema.columns WHERE table_name='inv_scan' AND column_name='uid'").fetchone()
+        else:
+            tem = any(x[1] == "uid" for x in c.execute("PRAGMA table_info(inv_scan)").fetchall())
+        if not tem:
+            c.execute("ALTER TABLE inv_scan ADD COLUMN uid TEXT")
+        if PG:
+            tem = c.execute("SELECT 1 FROM pg_indexes WHERE indexname='inv_scan_uid'").fetchone()
+        else:
+            tem = c.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='inv_scan_uid'").fetchone()
+        if not tem:
+            c.execute("CREATE UNIQUE INDEX inv_scan_uid ON inv_scan (uid)")
+        c.execute("""CREATE TABLE IF NOT EXISTS inv_scan_cod (codigo TEXT PRIMARY KEY, sku TEXT, nome TEXT, kit INTEGER, comps TEXT, em BIGINT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS inv_scan_fila (por TEXT PRIMARY KEY, n INTEGER, em BIGINT)""")
 
     def _kit_bling(sku):
         """-> (eh_kit, componentes[str]) pelo formato do produto no Bling (E = composição/kit). Erro -> (False, [])."""
@@ -1909,7 +1937,7 @@ def registrar(bp):
 
     NAO_ACHOU = "Produto não encontrado"
 
-    def _resolver_codigo(c, codigo):
+    def _resolver_codigo(c, codigo, bling=True):
         """Código bipado -> (sku, nome) do produto, ou (None, motivo). Biel 03/12: a câmera às vezes lê código de barras
         errado (vira um "produto" fantasma com 1 unidade) e o código de fábrica (EAN) nem sempre é o SKU.
         Ordem: código ligado pelo gestor (inv_codigo) -> SKU no WMS -> SKU no Bling."""
@@ -1917,6 +1945,9 @@ def registrar(bp):
         if not cod:
             return None, "Código vazio."
         r = c.execute("SELECT sku, nome FROM inv_codigo WHERE codigo=?", (cod.lower(),)).fetchone()
+        if r:
+            return r["sku"], r["nome"]
+        r = c.execute("SELECT sku, nome FROM inv_scan_cod WHERE codigo=?", (cod.lower(),)).fetchone()
         if r:
             return r["sku"], r["nome"]
         for sql in ("SELECT sku, nome FROM produtos WHERE UPPER(sku)=UPPER(?)",):
@@ -1933,6 +1964,8 @@ def registrar(bp):
                 return r["sku_key"], r["nome"]
         except Exception:
             pass
+        if not bling:
+            return None, None                    # só local: não achou aqui (pode existir no Bling)
         try:
             NA, bs = _bling()
             r = NA._bling_req(bs._get, "/produtos", params={"codigo": cod, "limite": 5})
@@ -1954,11 +1987,26 @@ def registrar(bp):
         cod = str(request.args.get("codigo") or "").strip()
         with db_session() as c:
             _tab_scan(c)
+            cache = c.execute("SELECT sku, nome, kit, comps FROM inv_scan_cod WHERE codigo=?", (cod.lower(),)).fetchone()
             sku, nome = _resolver_codigo(c, cod)
         if not sku:
             ean = cod.isdigit() and 8 <= len(cod) <= 14
             return jsonify({"error": (f"O código {cod} não é de nenhum produto. Bipa a ETIQUETA do WMS (ou use Sem etiqueta)."
                                       if ean else f"O código {cod} não é de nenhum produto."), "ean": ean, "codigo": cod}), 404
+        if cache:
+            kit, comps = bool(cache["kit"]), [x for x in str(cache["comps"] or "").split("|") if x]
+        else:
+            kit, comps = _kit_bling(sku)
+            try:
+                with db_session() as c:
+                    c.execute("DELETE FROM inv_scan_cod WHERE codigo=?", (cod.lower(),))
+                    c.execute("INSERT INTO inv_scan_cod (codigo, sku, nome, kit, comps, em) VALUES (?,?,?,?,?,?)",
+                              (cod.lower(), sku, nome, 1 if kit else 0, "|".join(comps), int(time.time())))
+            except Exception:
+                pass
+        if kit:
+            return jsonify({"error": f"{sku} é um KIT no Bling: não se conta kit, conte o produto base" + (f" ({', '.join(comps)})" if comps else "") + ".",
+                            "kit": True, "componentes": comps}), 409
         return jsonify({"ok": True, "sku": sku, "nome": nome, "codigo": cod})
 
     @bp.post("/inventario/scanner/ligar")
@@ -2006,17 +2054,31 @@ def registrar(bp):
         d = request.get_json(silent=True) or {}
         sku = str(d.get("sku") or "").strip()
         eu, agora = _quem(), int(time.time())
-        with db_session() as c:
-            _tab_scan(c)
-            c.execute("DELETE FROM inv_scan_andamento WHERE por=?", (eu,))
-            if sku:
+        try:
+            with db_session() as c:
+                _tab_scan(c)
+                if "fila" in d:                      # quantas contagens esse celular tem guardadas esperando envio
+                    try:
+                        n = max(0, int(d.get("fila") or 0))
+                    except (TypeError, ValueError):
+                        n = 0
+                    c.execute("INSERT INTO inv_scan_fila (por, n, em) VALUES (?,?,?) ON CONFLICT (por) DO UPDATE SET n=excluded.n, em=excluded.em",
+                              (eu, n, agora))
+                if "sku" not in d:
+                    return jsonify({"ok": True})
+                if not sku:
+                    c.execute("DELETE FROM inv_scan_andamento WHERE por=?", (eu,))
+                    return jsonify({"ok": True})
                 kk = _key(sku)
                 try:
                     q = float(d.get("qtd") or 0)
                 except (TypeError, ValueError):
                     q = 0
-                c.execute("INSERT INTO inv_scan_andamento (por, sku, sku_key, nome, qtd, em) VALUES (?,?,?,?,?,?)",
+                c.execute("INSERT INTO inv_scan_andamento (por, sku, sku_key, nome, qtd, em) VALUES (?,?,?,?,?,?) "
+                          "ON CONFLICT (por) DO UPDATE SET sku=excluded.sku, sku_key=excluded.sku_key, nome=excluded.nome, qtd=excluded.qtd, em=excluded.em",
                           (eu, sku, kk, _nome_sku(c, sku, kk), q, agora))
+        except Exception as e:                       # "contando agora" é só vitrine: erro aqui nunca atrapalha a contagem
+            _LOG.warning("[inv-andamento] %s", e)
         return jsonify({"ok": True})
 
     def _kz(kk):
@@ -2065,13 +2127,19 @@ def registrar(bp):
             _scan_limpar_fantasmas(c)
         except Exception:
             pass
+        for g in c.execute("SELECT LTRIM(sku_key,'0') AS kz, MAX(sku_key) AS kk FROM inv_scan WHERE dia=? AND bling IS NULL AND msg IS NULL "
+                           "AND em < ? GROUP BY LTRIM(sku_key,'0')", (_hoje(), agora - 45)).fetchall():
+            _conf_enfileirar(g["kk"])               # ficou sem conferir (servidor reiniciou no meio): confere agora
         for g in c.execute("SELECT LTRIM(sku_key,'0') AS kz, MAX(sku_key) AS kk FROM inv_scan WHERE dia=? GROUP BY LTRIM(sku_key,'0')", (_hoje(),)).fetchall():
-            u = c.execute("SELECT sku, nome, bling, separados, msg, por, em FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? ORDER BY id DESC LIMIT 1",
-                          (_hoje(), g["kz"])).fetchone()
-            if not u or (u["bling"] is None and not u["msg"]):
+            if c.execute("SELECT 1 FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? AND bling IS NULL AND msg IS NULL LIMIT 1", (_hoje(), g["kz"])).fetchone():
+                continue                            # tem contagem esperando a fila: ela confere
+            u = c.execute("SELECT sku, nome, bling, separados, msg, por, em FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? "
+                          "AND (bling IS NOT NULL OR msg IS NOT NULL) ORDER BY id DESC LIMIT 1", (_hoje(), g["kz"])).fetchone()
+            if not u or (u["bling"] is None and not u["msg"]) or str(u["msg"] or "").startswith(NAO_ACHOU):
                 continue
             try:
-                _scan_conferir(c, g["kk"], u["sku"], u["nome"], u["bling"], u["separados"], u["msg"], u["por"], int(u["em"] or agora), so_se_mudou=True)
+                with _conf_db_lk:
+                    _scan_conferir(c, g["kk"], u["sku"], u["nome"], u["bling"], u["separados"], u["msg"], u["por"], int(u["em"] or agora), so_se_mudou=True)
             except Exception:
                 pass
 
@@ -2083,10 +2151,14 @@ def registrar(bp):
         for r in rows:
             d = {"sku_key": r["sku_key"], "sku": r["sku"], "nome": r["nome"], "total": float(r["total"] or 0), "contagens": int(r["n"]), "em": int(r["em"] or 0)}
             if gestor:
-                u = c.execute("SELECT bling, separados, bate, div_id, msg FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? ORDER BY id DESC LIMIT 1",
-                              (_hoje(), r["kz"])).fetchone()
-                if u:
+                u = c.execute("SELECT bling, separados, bate, div_id, msg FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? "
+                              "AND (bling IS NOT NULL OR msg IS NOT NULL) ORDER BY id DESC LIMIT 1", (_hoje(), r["kz"])).fetchone()
+                pend = c.execute("SELECT 1 FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? AND bling IS NULL AND msg IS NULL LIMIT 1",
+                                 (_hoje(), r["kz"])).fetchone()
+                if u and not pend:
                     d.update({"bling": u["bling"], "separados": u["separados"], "bate": bool(u["bate"]), "div_id": u["div_id"], "msg": u["msg"]})
+                else:
+                    d["conferindo"] = True
             out.append(d)
         return out
 
@@ -2099,13 +2171,23 @@ def registrar(bp):
         gestor = _gestor()
         with db_session() as c:
             _tab_scan(c)
-            rows = [dict(r) for r in c.execute("SELECT * FROM inv_scan WHERE dia=? ORDER BY id DESC LIMIT 300", (_hoje(),)).fetchall()]
+            if gestor:
+                rows = [dict(r) for r in c.execute("SELECT * FROM inv_scan WHERE dia=? ORDER BY id DESC LIMIT 300", (_hoje(),)).fetchall()]
+            else:
+                rows = [dict(r) for r in c.execute("SELECT * FROM inv_scan WHERE dia=? AND por=? ORDER BY id DESC LIMIT 200", (_hoje(), _quem())).fetchall()]
             hoje = c.execute("SELECT COUNT(*) AS n, COUNT(DISTINCT sku_key) AS skus FROM inv_scan WHERE dia=?", (_hoje(),)).fetchone()
             agora = int(time.time())
             and_ = [dict(r) for r in c.execute("SELECT * FROM inv_scan_andamento WHERE em >= ? ORDER BY em DESC", (agora - 1800,)).fetchall()]
-            if gestor:
-                _scan_reconciliar(c)
+            _scan_reconciliar(c)
             totais = _scan_totais(c, gestor)
+            pessoas, filas, conferindo = [], [], 0
+            if gestor:
+                pessoas = [dict(r) for r in c.execute(
+                    "SELECT por, COUNT(*) AS contagens, COALESCE(SUM(qtd),0) AS unidades, COUNT(DISTINCT LTRIM(sku_key,'0')) AS produtos, "
+                    "MIN(em) AS primeira, MAX(em) AS ultima FROM inv_scan WHERE dia=? GROUP BY por ORDER BY COUNT(*) DESC", (_hoje(),)).fetchall()]
+                filas = [dict(r) for r in c.execute("SELECT por, n, em FROM inv_scan_fila WHERE n > 0 AND em >= ?", (agora - 3600,)).fetchall()]
+                conferindo = int(c.execute("SELECT COUNT(DISTINCT LTRIM(sku_key,'0')) AS n FROM inv_scan WHERE dia=? AND bling IS NULL AND msg IS NULL",
+                                           (_hoje(),)).fetchone()["n"] or 0)
             divs = []
             if gestor:
                 divs = [dict(r) for r in c.execute("SELECT id, sku, sku_key, nome, contado, contado1, bling, separados, contado_por, criado_em, decidido_por "
@@ -2120,6 +2202,9 @@ def registrar(bp):
                 "sem_etiqueta": sem_etq, "gestor": gestor, "eu": _quem(), "agora": agora}
         if gestor:
             resp["divergentes"] = divs
+            resp["pessoas"] = pessoas
+            resp["filas"] = filas
+            resp["conferindo"] = conferindo
             resp["hoje"]["ok"] = sum(1 for t in totais if t.get("bate"))
             resp["hoje"]["nao"] = sum(1 for t in totais if t.get("bate") is False)
         return jsonify(resp)
@@ -2159,30 +2244,33 @@ def registrar(bp):
         except (TypeError, ValueError):
             pp = p = None
         sem_etq = 1 if d.get("sem_etiqueta") else 0
+        uid = (str(d.get("uid") or "").strip()[:64]) or None
         eu, agora = _quem(), int(time.time())
         gestor = _gestor()
+
+        def _resposta(c, row):
+            t = c.execute("SELECT COALESCE(SUM(qtd),0) AS t, COUNT(*) AS n FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=?",
+                          (row["dia"], _kz(row["sku_key"]))).fetchone()
+            item = {"id": row["id"], "sku": row["sku"], "nome": row["nome"], "qtd": float(row["qtd"] or 0), "total": float(t["t"] or 0),
+                    "contagens": int(t["n"] or 0), "por": row["por"], "em": int(row["em"] or 0)}
+            return jsonify({"ok": True, "salvo": True, "conferindo": True, "item": item})
+
+        # Biel 03/12 (4 pessoas bipando): GRAVA PRIMEIRO, sem esperar o Bling. A conferência com o Bling roda por trás.
         with db_session() as c:
             _tab_scan(c)
-            sku_ok, _nm = _resolver_codigo(c, sku)
-        if not sku_ok:
-            return jsonify({"error": f"O código {sku} não é de nenhum produto: não contei. Bipa a etiqueta do WMS.", "fantasma": True}), 404
-        sku, kk = sku_ok, _key(sku_ok)
-        # kit (composição) não se conta — só o produto base
-        eh_kit, comps = _kit_bling(sku)
-        if eh_kit:
-            with db_session() as c:
-                _tab_scan(c)
-                c.execute("DELETE FROM inv_scan_andamento WHERE por=?", (eu,))
-            return jsonify({"error": f"{sku} é um KIT no Bling: não se conta kit, conte o produto base" + (f" ({', '.join(comps)})" if comps else "") + ".",
-                            "kit": True, "componentes": comps}), 409
-        saldo, _pid, erro = _saldo_bling(sku)
-        if erro and erro.startswith(NAO_ACHOU):
-            return jsonify({"error": f"O código {sku} não é de nenhum produto no Bling: não contei.", "fantasma": True}), 404
-        with db_session() as c:
-            _tab_scan(c)
+            if uid:
+                ja = c.execute("SELECT * FROM inv_scan WHERE uid=?", (uid,)).fetchone()
+                if ja:
+                    return _resposta(c, ja)              # reenvio da mesma contagem: não conta de novo
+            sku_ok, _nm = _resolver_codigo(c, sku, bling=False)
+            if sku_ok:
+                k_ = c.execute("SELECT kit, comps FROM inv_scan_cod WHERE codigo=? OR codigo=?", (sku.lower(), sku_ok.lower())).fetchone()
+                if k_ and k_["kit"]:
+                    return jsonify({"error": f"{sku_ok} é um KIT no Bling: não se conta kit, conte o produto base.", "kit": True}), 409
+                sku, kk = sku_ok, _key(sku_ok)
+            # não achou aqui: grava assim mesmo (nunca perde contagem) e a conferência decide se é leitura errada
             c.execute("DELETE FROM inv_scan_andamento WHERE por=?", (eu,))
             nome = _nome_sku(c, sku, kk)
-            sep = _separados(c, sku) if erro is None else 0
             if pp is not None and q > 0:              # bipou a placa: o mapa aprende onde o produto está
                 try:
                     if not c.execute("SELECT 1 FROM mapa_localizacao WHERE sku_key=? AND porta_palet=? AND posicao=?", (kk, pp, p)).fetchone():
@@ -2190,25 +2278,91 @@ def registrar(bp):
                                   (kk, sku, nome, pp, p, agora))
                 except Exception:
                     pass
-            n_antes = int(c.execute("SELECT COUNT(*) AS n FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=?", (_hoje(), _kz(kk))).fetchone()["n"] or 0)
-            sid = _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, separados, bate, div_id, msg, porta_palet, posicao, por, em, rodada, sem_etq) "
-                          "VALUES (?,?,?,?,?,?,?,0,NULL,?,?,?,?,?,?,?)", (_hoje(), sku, kk, nome, q, saldo, sep, erro, pp, p, eu, agora, n_antes + 1, sem_etq))
-            total, n, bate, did = _scan_conferir(c, kk, sku, nome, saldo, sep, erro, eu, agora, locais=json.dumps([[pp or 0, p or 0, q]]))
-            # inventário geral por lista aberto: marca lá também (some da lista)
+        try:
+            with db_session() as c:
+                n_antes = int(c.execute("SELECT COUNT(*) AS n FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=?", (_hoje(), _kz(kk))).fetchone()["n"] or 0)
+                sid = _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, separados, bate, div_id, msg, porta_palet, posicao, por, em, "
+                              "rodada, sem_etq, uid) VALUES (?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,?,?,?,?,?,?,?)",
+                           (_hoje(), sku, kk, nome, q, pp, p, eu, agora, n_antes + 1, sem_etq, uid))
+                row = c.execute("SELECT * FROM inv_scan WHERE id=?", (sid,)).fetchone()
+                resp = _resposta(c, row)
+        except Exception as e:
+            if uid and "unique" in str(e).lower():  # mesma contagem chegou 2 vezes ao mesmo tempo
+                with db_session() as c:
+                    ja = c.execute("SELECT * FROM inv_scan WHERE uid=?", (uid,)).fetchone()
+                    if ja:
+                        return _resposta(c, ja)
+            raise
+        _conf_enfileirar(kk)
+        return resp
+
+    # ─────── conferência com o Bling por trás (uma fila por processo; o Pronto nunca espera o Bling)
+    _conf_fila: "_queue.Queue" = _queue.Queue()
+    _conf_pend: set = set()
+    _conf_lk = threading.Lock()
+    _conf_db_lk = threading.Lock()
+    _conf_thr = {"t": None}
+
+    def _conf_enfileirar(kk):
+        kz = _kz(kk)
+        with _conf_lk:
+            if kz not in _conf_pend:
+                _conf_pend.add(kz)
+                _conf_fila.put(kk)
+            t = _conf_thr["t"]
+            if not t or not t.is_alive():
+                t = threading.Thread(target=_conf_loop, daemon=True, name="inv-conferir")
+                t.start()
+                _conf_thr["t"] = t
+
+    def _conf_loop():
+        while True:
+            kk = _conf_fila.get()
+            with _conf_lk:
+                _conf_pend.discard(_kz(kk))         # contagem nova durante a conferência -> entra de novo na fila
             try:
-                g = _geral_aberto(c)
-                if g and g["status"] == "procurando" and _gsku(c, int(g["id"]), kk):
-                    c.execute("INSERT INTO inv_geral_extra (geral_id, sku_key, sku, nome, qtd, porta_palet, posicao, por, em) VALUES (?,?,?,?,?,?,?,?,?)",
-                              (int(g["id"]), kk, sku, nome, q, pp, p, eu, agora))
-                    _gsku_gravar(c, int(g["id"]), kk, status="ok" if bate else "divergente", contado=total, bling=saldo, separados=sep,
-                                 div_id=did, por=eu, trava_por=None, trava_em=None, msg=erro)
-            except Exception:
-                pass
-        item = {"id": sid, "sku": sku, "nome": nome, "qtd": q, "total": total, "contagens": n, "por": eu, "em": agora}
-        if gestor:
-            item.update({"bate": bate, "bling": saldo, "separados": sep, "msg": erro, "div_id": did})
-            return jsonify({"ok": True, "bate": bate, "item": item})
-        return jsonify({"ok": True, "salvo": True, "item": item})
+                _conf_um(kk)
+            except Exception as e:
+                _LOG.warning("[inv-conferir] %s: %s", kk, e)
+
+    def _conf_fantasma(kz, msg):
+        with db_session() as c:
+            c.execute("UPDATE inv_scan SET msg=? WHERE dia=? AND LTRIM(sku_key,'0')=?", (msg, _hoje(), kz))
+
+    def _conf_um(kk):
+        kz = _kz(kk)
+        with db_session() as c:
+            u = c.execute("SELECT id, sku, nome, por FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? ORDER BY id DESC LIMIT 1", (_hoje(), kz)).fetchone()
+            if not u:
+                return
+            sku, nome, por, uid_ = u["sku"], u["nome"], u["por"], int(u["id"])
+            local, _ = _resolver_codigo(c, sku, bling=False)
+        if not local:
+            with db_session() as c:
+                achou, nm = _resolver_codigo(c, sku, bling=True)
+            if not achou:
+                _conf_fantasma(kz, NAO_ACHOU + " (código lido não é produto)")
+                return
+            nome = nome or nm
+        saldo, _pid, erro = _saldo_bling(sku)
+        if erro and erro.startswith(NAO_ACHOU):
+            _conf_fantasma(kz, erro)
+            return
+        agora = int(time.time())
+        with _conf_db_lk:
+            with db_session() as c:
+                sep = _separados(c, sku) if erro is None else 0
+                # marca como conferidas todas as contagens desse produto até a última (as que chegarem depois voltam pra fila)
+                c.execute("UPDATE inv_scan SET bling=?, separados=?, msg=? WHERE dia=? AND LTRIM(sku_key,'0')=? AND id<=?",
+                          (saldo, sep, erro, _hoje(), kz, uid_))
+                total, n, bate, did = _scan_conferir(c, kk, sku, nome, saldo, sep, erro, por, agora)
+                try:
+                    g = _geral_aberto(c)
+                    if g and g["status"] == "procurando" and _gsku(c, int(g["id"]), _key(kk)):
+                        _gsku_gravar(c, int(g["id"]), _key(kk), status="ok" if bate else "divergente", contado=total, bling=saldo, separados=sep,
+                                     div_id=did, por=por, trava_por=None, trava_em=None, msg=erro)
+                except Exception:
+                    pass
 
     @bp.post("/inventario/geral/<int:gid>/devolver")
     @login_required
