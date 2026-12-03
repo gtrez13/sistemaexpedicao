@@ -5,7 +5,7 @@ REF="${1:?uso: bash ligar_geral_lista.sh <commit>}"
 cd "$(dirname "$0")"
 case "$PWD" in *RussianL*) SVC=wms-russia.service;; *EuropaD*) SVC=wms-europa.service;; *) echo "pasta desconhecida: $PWD"; exit 1;; esac
 TS=$(date +%Y%m%d%H%M%S); BK="bak_gerallista_$TS"; mkdir -p "$BK"; cp -p tarefas_routes.py "$BK/"
-URL="https://raw.githubusercontent.com/gabrielclementino/sistemaexpedicao/$REF/tarefas_routes.py"
+URL="https://raw.githubusercontent.com/gtrez13/sistemaexpedicao/$REF/tarefas_routes.py"
 curl -fsSL "$URL" -o tarefas_routes.py.new || { echo "não baixei $URL"; rm -f tarefas_routes.py.new; exit 1; }
 grep -q 'modo == "lista"' tarefas_routes.py.new || { echo "arquivo baixado não tem o modo lista"; rm -f tarefas_routes.py.new; exit 1; }
 # preserva o enxerto do investigador se o commit baixado não tiver
