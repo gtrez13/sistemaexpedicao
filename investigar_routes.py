@@ -165,10 +165,63 @@ def ligar_worker():
     _log(f"ligado (janela {DIAS} d, olha a fila a cada {INTERVALO} s)")
 
 
+AUTO = (os.environ.get("INV_INVESTIGA_AUTO", "1") or "1").strip() not in ("0", "false", "False")
+AUTO_MAX = float(os.environ.get("INV_INVESTIGA_AUTO_MAX", "50") or 50)      # não resolve sozinho diferença maior que isso
+CAUSAS_CONCRETAS = {"VENDA_SEM_BAIXA", "BALANCO", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO"}
+
+
+def _auto_resolver(l, laudo):
+    """Diferença inteira explicada por causa concreta (venda sem baixa, balanço, devolução sem NF, recebimento sem entrada,
+    não achado) e pequena -> o robô põe a contagem no Bling (balanço no depósito Local), fecha a divergência e registra o
+    porquê. Fora disso, fica para o admin. Desliga com INV_INVESTIGA_AUTO=0; limite INV_INVESTIGA_AUTO_MAX (50)."""
+    if not AUTO or not l.get("divergencia_id") or laudo.get("dif") is None:
+        return None
+    dif, expl = float(laudo["dif"]), float(laudo.get("explicado") or 0)
+    if abs(dif) < 1 or abs(dif) > AUTO_MAX or abs(dif - expl) >= 1:
+        return None
+    causas = [a for a in laudo["achados"] if a["tipo"] in CAUSAS_CONCRETAS]
+    if not causas or any(a["tipo"] == "SEM_EXPLICACAO" for a in laudo["achados"]):
+        return None
+    if (os.environ.get("INV_BLING_ESCREVER", "1") or "1").lower() in ("0", "false", "nao", "não", "off"):
+        return None
+    try:
+        import naoachado_routes as NA
+        bs = _bling()
+        with db_session() as c:
+            v = c.execute("SELECT * FROM inv_divergencia WHERE id=? AND status='aberta'", (l["divergencia_id"],)).fetchone()
+            if not v:
+                return None
+            v = dict(v)
+        alvo = float(v["contado"] or 0)
+        dep = NA._deposito()
+        pid = NA._produto_id(bs, v["sku"])
+        antes = NA._saldo_no_deposito(bs, pid, dep)
+        motivo = "; ".join(f"{a['tipo']} {a['qtd']:+g}" for a in causas)
+        corpo = {"produto": {"id": pid}, "deposito": {"id": int(dep)}, "operacao": "B", "quantidade": alvo,
+                 "observacoes": f"WMS robô investigador: contado {alvo:g}, Bling {antes:g}; causa: {motivo}"[:250]}
+        w = NA._bling_req(bs._post, "/estoques", json=corpo)
+        if w.status_code not in (200, 201):
+            return {"ok": False, "msg": f"Bling recusou o balanço automático: HTTP {w.status_code} {w.text[:160]}"}
+        depois = NA._saldo_no_deposito(bs, pid, dep)
+        ok = abs(depois - alvo) < 1e-6
+        msg = f"Robô: {antes:g} -> {depois:g} ({motivo})."
+        with db_session() as c:
+            c.execute("UPDATE inv_divergencia SET status=?, valor=?, decidido_por=?, decidido_em=?, bling_msg=? WHERE id=? AND status='aberta'",
+                      ("substituida" if ok else "aberta", alvo, "ROBO", _agora(), msg[:400], l["divergencia_id"]))
+        _log(f"{l['sku']}: resolvido sozinho ({msg})" if ok else f"{l['sku']}: balanço automático não ficou no valor ({msg})")
+        return {"ok": ok, "msg": msg}
+    except Exception as e:
+        return {"ok": False, "msg": f"auto: {type(e).__name__}: {e}"[:200]}
+
+
 def _rodar(l):
     _rodando.update({"id": l["id"], "sku": l["sku"], "desde": _agora()})
     try:
         laudo = investigar(l["sku"], l.get("divergencia_id"))
+        auto = _auto_resolver(l, laudo)
+        if auto:
+            laudo["auto"] = auto
+            laudo["resumo"] = (laudo.get("resumo") or "") + (" · RESOLVIDO PELO ROBÔ" if auto.get("ok") else f" · auto falhou: {auto.get('msg')}")
         with db_session() as c:
             c.execute("UPDATE inv_laudo SET status='pronto', terminou_em=?, dif=?, explicado=?, resumo=?, laudo=?, erro=NULL, nome=COALESCE(nome, ?) WHERE id=?",
                       (_agora(), laudo.get("dif"), laudo.get("explicado"), laudo.get("resumo"), json.dumps(laudo, ensure_ascii=False, default=str),
@@ -412,6 +465,45 @@ def _wms_saidas(c, sku, desde_ts):
     return out
 
 
+def _wms_entradas(c, sku, desde_ts):
+    """Coisas que ENTRARAM no galpão e podem não ter entrado no Bling (explicam 'tem mais no galpão'):
+    devoluções recebidas sem NF de devolução no Bling; recebimento conferido sem entrada lançada; 'não achado' zerado no Bling
+    e depois achado; e o contrário: 'não achado' confirmado (Bling já foi zerado)."""
+    out = {"devolucoes": [], "recebimento": [], "nao_achado": []}
+    try:
+        rows = c.execute("""SELECT id, numero_venda, loja, qtd, status, data_recebimento, nf_dev_numero, nf_dev_situacao, volta_estoque, destino, criado_em
+                              FROM devolucoes WHERE sku_key=? AND criado_em >= ? ORDER BY criado_em DESC LIMIT 100""", (_key(sku), desde_ts)).fetchall()
+        for r in rows:
+            r = dict(r)
+            sem_nf = not (r.get("nf_dev_numero") or "") or str(r.get("nf_dev_situacao") or "").lower() in ("", "pendente", "rejeitada", "erro")
+            out["devolucoes"].append({"id": r["id"], "venda": r["numero_venda"], "loja": r["loja"], "qtd": float(r["qtd"] or 0), "status": r["status"],
+                                      "recebida_em": r["data_recebimento"], "nf": r.get("nf_dev_numero"), "nf_situacao": r.get("nf_dev_situacao"),
+                                      "sem_nf": sem_nf, "volta_estoque": r.get("volta_estoque"), "destino": r.get("destino")})
+    except Exception as e:
+        out["erro_devolucoes"] = str(e)[:120]
+    try:
+        rows = c.execute("""SELECT n.numero, n.status, n.fornecedor_nome, i.qtd_nf, i.qtd_conferida, n.criado_em FROM receb_itens i JOIN receb_notas n ON n.id = i.nota_id
+                             WHERE UPPER(i.sku) = UPPER(?) AND n.criado_em >= ? ORDER BY n.criado_em DESC LIMIT 50""", (sku, desde_ts)).fetchall()
+        for r in rows:
+            r = dict(r)
+            out["recebimento"].append({"nf": r["numero"], "status": r["status"], "fornecedor": (r["fornecedor_nome"] or "")[:40],
+                                       "qtd_nf": float(r["qtd_nf"] or 0), "conferida": float(r["qtd_conferida"] or 0),
+                                       "entrada_feita": str(r["status"] or "").lower() in ("entrada_ok", "lancada", "concluida", "entrada concluída", "ok")})
+    except Exception as e:
+        out["erro_recebimento"] = str(e)[:120]
+    try:
+        rows = c.execute("""SELECT id, qtd, ml_id, estoque_bling, status, reportado_por, reportado_em, parecer, decidido_por FROM nao_achado
+                             WHERE sku_key=? AND reportado_em >= ? ORDER BY reportado_em DESC LIMIT 50""", (_key(sku), desde_ts)).fetchall()
+        for r in rows:
+            r = dict(r)
+            out["nao_achado"].append({"id": r["id"], "qtd": float(r["qtd"] or 0), "pedido": r["ml_id"], "bling_antes": r["estoque_bling"], "status": r["status"],
+                                      "por": r["reportado_por"], "em": datetime.fromtimestamp(int(r["reportado_em"] or 0), BRT).strftime("%d/%m %H:%M") if r["reportado_em"] else "",
+                                      "parecer": r.get("parecer"), "decidido_por": r.get("decidido_por")})
+    except Exception as e:
+        out["erro_nao_achado"] = str(e)[:120]
+    return out
+
+
 # ─────────────────────────── a investigação ───────────────────────────
 def investigar(sku, divergencia_id=None):
     desde = datetime.now(BRT) - timedelta(days=DIAS)
@@ -527,12 +619,40 @@ def investigar(sku, divergencia_id=None):
     except Exception as e:
         avisos.append(f"ML: {type(e).__name__}: {e}"[:200])
 
+    # 5b) entradas no galpão que podem não estar no Bling
+    with db_session() as c:
+        ent = _wms_entradas(c, sku, int(desde.timestamp()))
+    fontes["wms_entradas"] = ent
+    dev_sem_nf = [d for d in ent["devolucoes"] if d["sem_nf"] and str(d.get("status") or "") not in ("cancelada",)]
+    if dev_sem_nf:
+        q = sum(d["qtd"] for d in dev_sem_nf)
+        achados.append({"tipo": "DEVOLUCAO_SEM_NF", "qtd": q, "grave": True,
+                        "texto": f"{len(dev_sem_nf)} devolução(ões) chegaram no galpão ({q:g} un.) sem nota de devolução no Bling: "
+                                 + ", ".join(f"venda {d['venda']} ({d['loja'] or '?'}, {d['qtd']:g}, {d.get('recebida_em') or 'sem data'})" for d in dev_sem_nf[:8])
+                                 + ". O produto está na prateleira e o Bling não sabe: gerar a NF de devolução (tela Devoluções) ou lançar a entrada."})
+    rec_sem = [r for r in ent["recebimento"] if r["conferida"] > 0 and not r["entrada_feita"]]
+    if rec_sem:
+        q = sum(r["conferida"] for r in rec_sem)
+        achados.append({"tipo": "RECEBIMENTO_SEM_ENTRADA", "qtd": q, "grave": True,
+                        "texto": f"{len(rec_sem)} nota(s) de entrada conferida(s) no galpão ({q:g} un.) e a entrada ainda não foi lançada no Bling: "
+                                 + ", ".join(f"NF {r['nf']} {r['fornecedor']} ({r['conferida']:g}, status {r['status']})" for r in rec_sem[:6])
+                                 + ". Terminar a entrada no Recebimento resolve."})
+    na_zerado = [x for x in ent["nao_achado"] if str(x.get("status") or "") not in ("achei", "restaurado", "cancelado")]
+    if na_zerado:
+        q = sum(x["qtd"] for x in na_zerado)
+        achados.append({"tipo": "NAO_ACHADO", "qtd": q, "grave": True,
+                        "texto": f"{len(na_zerado)} relato(s) de 'não encontrei' ({q:g} un.) zeraram o Bling: "
+                                 + ", ".join(f"{x['em']} {x['por']} pedido {x['pedido']} (Bling era {x['bling_antes']})" for x in na_zerado[:6])
+                                 + ". Se agora contaram o produto, ele foi achado: o Bling tem que voltar (botão 'Achei' em Não achados ou pôr a contagem)."})
+
     # 6) o que sobrou
     explicado = 0.0
     if dif is not None:
         for a in achados:
-            if a["tipo"] in ("VENDA_SEM_BAIXA", "BALANCO"):
+            if a["tipo"] in ("VENDA_SEM_BAIXA", "BALANCO", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA"):
                 explicado += a["qtd"]
+            elif a["tipo"] == "NAO_ACHADO" and dif > 0:
+                explicado += min(a["qtd"], dif - explicado)
         resto = dif - explicado
         if abs(resto) >= 1:
             achados.append({"tipo": "SEM_EXPLICACAO", "qtd": resto, "grave": True,
@@ -561,6 +681,12 @@ def _sugestao(achados, real_full, full_neg):
         s.append("Olhar os balanços manuais: quem fez e por quê; se foi indevido, o admin põe a contagem no Bling.")
     if "LOTES_X_SALDO" in tipos:
         s.append("Pedir ao Bling/ajustar lotes: baixas sem lote deixam o FEFO errado (não muda a quantidade total).")
+    if "DEVOLUCAO_SEM_NF" in tipos:
+        s.append("Gerar a NF de devolução no Bling pela tela Devoluções (o estoque volta sozinho).")
+    if "RECEBIMENTO_SEM_ENTRADA" in tipos:
+        s.append("Terminar a entrada da NF no Recebimento (manifestar/importar/lançar).")
+    if "NAO_ACHADO" in tipos:
+        s.append("Em Não achados, marcar 'Achei' para devolver o saldo ao Bling.")
     if "SEM_EXPLICACAO" in tipos:
         s.append("Pôr a contagem no Bling (botão da divergência) e registrar a perda/sobra.")
     return s
