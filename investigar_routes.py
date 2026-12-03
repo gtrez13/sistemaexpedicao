@@ -21,7 +21,7 @@ E escreve achados do tipo:
 
 Rotas (prefixo do blueprint /api):
   GET  /inventario/laudos                         laudos (abertas por padrão; ?status=todas)
-  GET  /inventario/laudos/<divergencia_id>        laudo de uma divergência
+  GET  /inventario/laudos/<divergencia_id>        laudo de uma divergência ({laudo: null} = ninguém pediu ainda)
   POST /inventario/laudos/<divergencia_id>/rodar  investiga de novo agora
   POST /inventario/laudos/sku                     {sku} investiga um SKU sem divergência (admin)
   GET  /inventario/laudos/full-negativo           varredura: SKUs com depósito Full negativo (cache 6 h; ?forcar=1)
@@ -56,6 +56,8 @@ BRT = timezone(timedelta(hours=-3))
 LIGADO = (os.environ.get("INV_INVESTIGA", "1") or "1").strip() not in ("0", "false", "False")
 DIAS = int(os.environ.get("INV_INVESTIGA_DIAS", "180") or 180)
 INTERVALO = int(os.environ.get("INV_INVESTIGA_INTERVALO", "120") or 120)
+# Biel 03/12: a divergência fica na tela até o galpão procurar o produto; o robô só entra quando alguém clica "Investigar".
+AUTOFILA = (os.environ.get("INV_INVESTIGA_AUTOFILA", "0") or "0").strip() in ("1", "true", "True")
 _ok_tab = False
 _lk = threading.Lock()
 _rodando = {"id": None, "sku": None, "desde": 0}
@@ -161,7 +163,8 @@ def _worker():
     while True:
         try:
             _tabelas()
-            _enfileirar_divergencias_abertas()
+            if AUTOFILA:
+                _enfileirar_divergencias_abertas()
             with db_session() as c:
                 r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY criado_em LIMIT 1").fetchone()
                 if r:
