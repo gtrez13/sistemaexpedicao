@@ -32,6 +32,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -140,6 +142,7 @@ def _enfileirar_divergencias_abertas():
 
 
 def _worker():
+    time.sleep(90)                                         # deixa o gunicorn terminar de subir antes de mexer no banco
     while True:
         try:
             _tabelas()
@@ -148,12 +151,43 @@ def _worker():
                 r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY criado_em LIMIT 1").fetchone()
                 if r:
                     c.execute("UPDATE inv_laudo SET status='rodando', comecou_em=? WHERE id=?", (_agora(), r["id"]))
+                # investigação travada há mais de 20 min (processo morreu): volta para a fila uma vez
+                c.execute("UPDATE inv_laudo SET status='erro', erro='travou (mais de 20 min)', terminou_em=? WHERE status='rodando' AND comecou_em < ?",
+                          (_agora(), _agora() - 1200))
             if r:
-                _rodar(dict(r))
+                _rodar_em_processo(dict(r))
                 continue                                   # próximo da fila sem esperar
         except Exception as e:
             _log(f"worker: {type(e).__name__}: {e}")
         time.sleep(INTERVALO)
+
+
+def _rodar_em_processo(l):
+    """A investigação (Playwright + Bling + ML, minutos) roda num PROCESSO separado: não segura conexão nem thread do
+    gunicorn (03/12 09:34: investigar dentro do worker travou o WMS no boot)."""
+    _rodando.update({"id": l["id"], "sku": l["sku"], "desde": _agora()})
+    try:
+        py = os.path.join(BASE_DIR, "venv", "bin", "python")
+        if not os.path.exists(py):
+            py = sys.executable
+        r = subprocess.run([py, "-u", os.path.abspath(__file__), "--rodar", str(l["id"])], cwd=BASE_DIR, timeout=1200,
+                           capture_output=True, text=True)
+        for linha in (r.stdout or "").splitlines()[-12:]:
+            if "INVESTIGA" in linha:
+                print(linha, flush=True)
+        if r.returncode != 0:
+            _log(f"{l['sku']}: processo saiu com {r.returncode}: {(r.stderr or '')[-400:]}")
+            with db_session() as c:
+                c.execute("UPDATE inv_laudo SET status='erro', terminou_em=?, erro=? WHERE id=? AND status='rodando'",
+                          (_agora(), f"processo saiu com {r.returncode}: {(r.stderr or '')[-300:]}", l["id"]))
+    except subprocess.TimeoutExpired:
+        with db_session() as c:
+            c.execute("UPDATE inv_laudo SET status='erro', terminou_em=?, erro='passou de 20 min' WHERE id=?", (_agora(), l["id"]))
+        _log(f"{l['sku']}: passou de 20 min, cancelado")
+    except Exception as e:
+        _log(f"{l['sku']}: {type(e).__name__}: {e}")
+    finally:
+        _rodando.update({"id": None, "sku": None, "desde": 0})
 
 
 def ligar_worker():
@@ -859,3 +893,28 @@ def registrar(bp):
         with db_session() as c:
             lid = pedir(c, sku, None, None, _quem())
         return jsonify({"success": True, "laudo_id": lid})
+
+
+if __name__ == "__main__":                                 # python investigar_routes.py --rodar <laudo_id>
+    if len(sys.argv) >= 3 and sys.argv[1] == "--rodar":
+        sys.path.insert(0, BASE_DIR)
+        _tabelas()
+        with db_session() as c:
+            row = c.execute("SELECT * FROM inv_laudo WHERE id=?", (int(sys.argv[2]),)).fetchone()
+        if not row:
+            print(f"[INVESTIGA] laudo {sys.argv[2]} não existe", flush=True); sys.exit(2)
+        _rodar(dict(row))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "--sku":    # investiga um SKU agora, sem fila (teste)
+        sys.path.insert(0, BASE_DIR)
+        _tabelas()
+        with db_session() as c:
+            lid = pedir(c, sys.argv[2], None, None, "cli")
+            row = dict(c.execute("SELECT * FROM inv_laudo WHERE id=?", (lid,)).fetchone())
+        _rodar(row)
+        with db_session() as c:
+            r = c.execute("SELECT status, erro, resumo, laudo FROM inv_laudo WHERE id=?", (lid,)).fetchone()
+        j = json.loads(r["laudo"]) if r and r["laudo"] else {}
+        j.pop("fontes", None)
+        print(json.dumps({"status": r["status"] if r else None, "erro": r["erro"] if r else None, **j}, ensure_ascii=False, indent=1, default=str))
+    else:
+        print(__doc__)
