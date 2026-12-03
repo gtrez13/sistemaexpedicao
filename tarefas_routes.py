@@ -926,7 +926,8 @@ def _geral_resumo(c, g, gestor):
         if d.get("trava_em") and agora - int(d["trava_em"]) > GERAL_TRAVA_S:
             d["trava_por"] = None
         itens.append(d)
-    return {"geral": g, "estruturas": estr, "recontagens": rec, "conta": conta, "itens": itens,
+    return {"geral": g, "estruturas": estr, "recontagens": rec, "conta": conta, "itens": itens, "total_skus": len(skus),
+            "modo": "lista" if not estr else "mapa",
             "estruturas_feitas": sum(1 for x in estr if x["status"] == "feita"),
             "posicoes": sum(x["posicoes"] for x in estr), "posicoes_contadas": sum(min(x["contadas"], x["posicoes"]) for x in estr)}
 
@@ -937,6 +938,14 @@ def _geral_faltam(c, gid, eu):
     out = []
     por_pos, por_sku = _skus_no_mapa(c)
     ML, _ = _layout()
+    def rank(kk):
+        ks = por_sku.get(kk) or []
+        if not ks or not ML:
+            return (1, 0)
+        try:
+            return (0, min(ML.rank(int(a), int(b)) for a, b in ks))
+        except Exception:
+            return (1, 0)
     for r in c.execute("SELECT sku_key, sku, nome, status, trava_por, trava_em, msg FROM inv_geral_sku WHERE geral_id=? "
                        "AND status IN ('nao_contado','contar_de_novo') ORDER BY nome", (gid,)).fetchall():
         if r["msg"] == "conferindo":
@@ -948,7 +957,11 @@ def _geral_faltam(c, gid, eu):
         foto = next((it.get("foto") for k in (por_sku.get(r["sku_key"]) or []) for it in por_pos.get(k, [])
                      if _key(it["sku"]) == r["sku_key"] and it.get("foto")), None)
         out.append({"sku_key": r["sku_key"], "sku": r["sku"], "nome": r["nome"], "status": r["status"], "meu": trava == eu,
-                    "locais": locais, "foto": foto})
+                    "locais": locais, "foto": foto, "_r": rank(r["sku_key"])})
+    # "waze": contar_de_novo primeiro (já está na mão), depois a ordem da rota do mapa, depois quem o mapa não conhece (por nome)
+    out.sort(key=lambda x: (0 if x["status"] == "contar_de_novo" else 1, x["_r"], (x["nome"] or x["sku"] or "").lower()))
+    for x in out:
+        x.pop("_r", None)
     return out
 
 
@@ -1710,6 +1723,23 @@ def registrar(bp):
         if not _gestor():
             return jsonify({"error": "Só admin ou supervisor começa o inventário geral."}), 403
         _tabelas()
+        modo = str((request.get_json(silent=True) or {}).get("modo") or "").strip().lower()
+        if modo == "lista":
+            # Biel 03/12: "o mapa tá errado, vamos seguir sem mapa, apenas por lista". Nada de contagem por estrutura:
+            # o WMS lê tudo que tem saldo no Bling e o galpão vai bipando produto por produto, na ordem da rota (onde o
+            # mapa souber) — fase 'procurando' direto.
+            with _lk_geral:
+                with db_session() as c:
+                    if _geral_aberto(c):
+                        return jsonify({"error": "Já tem um inventário geral aberto."}), 409
+                    agora, eu = int(time.time()), _quem()
+                    gid = _ins(c, "INSERT INTO inv_geral (status, mes, criado_por, criado_em, msg) VALUES ('buscando', ?, ?, ?, ?)",
+                               (_mes(), eu, agora, "Lendo no Bling a lista de produtos com saldo… (1 a 3 min)"))
+                    c.execute("UPDATE tarefas SET status='cancelada', obs_fim=? WHERE tipo='inventario' AND status='aberta' "
+                              "AND id IN (SELECT tarefa_id FROM inv_dia WHERE dia=?)", ("Inventário geral começou.", _hoje()))
+                    g = c.execute("SELECT * FROM inv_geral WHERE id=?", (gid,)).fetchone()
+            threading.Thread(target=_fase2, args=(gid,), daemon=True).start()
+            return jsonify({"ok": True, "geral": dict(g), "contagens": 0, "posicoes": 0, "modo": "lista"})
         with _lk_geral:
             with db_session() as c:
                 if _geral_aberto(c):
