@@ -1856,6 +1856,103 @@ def registrar(bp):
         _checar_fim(gid)
         return jsonify({"ok": True, "status": "nao_encontrado"})
 
+    # ─────────────── Inventário por SCANNER (Biel 03/12 10:12): "pega qualquer produto, bipa, e o sistema começa a bater
+    # aquele em diante até eu dizer terminei; aí bate no Bling: bateu fica verde, não bateu fica vermelho e vai pra divergente".
+    # Sem lista, sem mapa, sem carregar nada antes. Uma rodada só: não bateu = divergência aberta na hora.
+    def _tab_scan(c):
+        pk = "BIGSERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        c.execute(f"""CREATE TABLE IF NOT EXISTS inv_scan (id {pk}, dia TEXT, sku TEXT, sku_key TEXT, nome TEXT, qtd DOUBLE PRECISION,
+            bling DOUBLE PRECISION, separados DOUBLE PRECISION, bate INTEGER, div_id BIGINT, msg TEXT, porta_palet INTEGER, posicao INTEGER,
+            por TEXT, em BIGINT)""")
+
+    @bp.get("/inventario/scanner")
+    @login_required
+    def inventario_scanner_ver():
+        """Contagens por scanner de hoje (as minhas primeiro). Operador não vê o número do Bling."""
+        _tabelas()
+        with db_session() as c:
+            _tab_scan(c)
+            rows = [dict(r) for r in c.execute("SELECT * FROM inv_scan WHERE dia=? ORDER BY id DESC LIMIT 300", (_hoje(),)).fetchall()]
+            hoje = c.execute("SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN bate=1 THEN 1 ELSE 0 END),0) AS ok FROM inv_scan WHERE dia=?", (_hoje(),)).fetchone()
+        gestor = _gestor()
+        for r in rows:
+            if not gestor:
+                for k in ("bling", "separados", "msg"):
+                    r.pop(k, None)
+        return jsonify({"itens": rows, "hoje": {"n": int(hoje["n"] or 0), "ok": int(hoje["ok"] or 0)}, "gestor": gestor, "eu": _quem()})
+
+    @bp.post("/inventario/scanner")
+    @login_required
+    def inventario_scanner_contar():
+        """{sku, qtd, porta_palet?, posicao?} -> confere com o Bling agora. -> {bate, item}."""
+        _tabelas()
+        d = request.get_json(silent=True) or {}
+        sku = str(d.get("sku") or "").strip()
+        kk = _key(sku)
+        if not kk:
+            return jsonify({"error": "Bipe um produto."}), 400
+        try:
+            q = float(d.get("qtd"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Quantidade inválida."}), 400
+        if q < 0 or q > 100000:
+            return jsonify({"error": "Quantidade inválida."}), 400
+        pp = p = None
+        try:
+            if d.get("porta_palet") not in (None, "") and d.get("posicao") not in (None, ""):
+                pp, p = int(d["porta_palet"]), int(d["posicao"])
+        except (TypeError, ValueError):
+            pp = p = None
+        eu, agora = _quem(), int(time.time())
+        saldo, _pid, erro = _saldo_bling(sku)
+        with db_session() as c:
+            _tab_scan(c)
+            nome = None
+            for sql, arg in (("SELECT nome FROM produtos WHERE UPPER(sku)=UPPER(?)", sku), ("SELECT nome FROM mapa_localizacao WHERE sku_key=?", kk)):
+                try:
+                    r = c.execute(sql, (arg,)).fetchone()
+                    if r and r["nome"]:
+                        nome = r["nome"]; break
+                except Exception:
+                    pass
+            sep = _separados(c, sku) if erro is None else 0
+            bate = erro is None and (abs(q - saldo) < 1e-6 or (sep > 0 and abs(q + sep - saldo) < 1e-6))
+            did = None
+            if not bate:
+                aberta = c.execute("SELECT id FROM inv_divergencia WHERE sku_key=? AND status='aberta' ORDER BY id DESC LIMIT 1", (kk,)).fetchone()
+                locais = json.dumps([[pp or 0, p or 0, q]])
+                if aberta:
+                    did = int(aberta["id"])
+                    c.execute("UPDATE inv_divergencia SET contado1=contado, contado=?, bling=?, separados=?, locais=?, contado_por=?, bling_msg=? WHERE id=?",
+                              (q, saldo, sep, locais, eu, erro, did))
+                else:
+                    did = _ins(c, "INSERT INTO inv_divergencia (tarefa_id, mes, sku, sku_key, nome, locais, contado, bling, separados, status, "
+                                  "criado_em, contado_por, bling_msg) VALUES (0,?,?,?,?,?,?,?,?,'aberta',?,?,?)",
+                               (_mes(), sku, kk, nome, locais, q, saldo, sep, agora, eu, erro))
+            if pp is not None and q > 0:              # bipou a placa: o mapa aprende onde o produto está
+                try:
+                    if not c.execute("SELECT 1 FROM mapa_localizacao WHERE sku_key=? AND porta_palet=? AND posicao=?", (kk, pp, p)).fetchone():
+                        c.execute("INSERT INTO mapa_localizacao (sku_key, sku, nome, porta_palet, posicao, atualizado_em) VALUES (?,?,?,?,?,?)",
+                                  (kk, sku, nome, pp, p, agora))
+                except Exception:
+                    pass
+            sid = _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, separados, bate, div_id, msg, porta_palet, posicao, por, em) "
+                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (_hoje(), sku, kk, nome, q, saldo, sep, 1 if bate else 0, did, erro, pp, p, eu, agora))
+            # se tem inventário geral por lista aberto, marca lá também (some da lista)
+            try:
+                g = _geral_aberto(c)
+                if g and g["status"] == "procurando" and _gsku(c, int(g["id"]), kk):
+                    c.execute("INSERT INTO inv_geral_extra (geral_id, sku_key, sku, nome, qtd, porta_palet, posicao, por, em) VALUES (?,?,?,?,?,?,?,?,?)",
+                              (int(g["id"]), kk, sku, nome, q, pp, p, eu, agora))
+                    _gsku_gravar(c, int(g["id"]), kk, status="ok" if bate else "divergente", contado=q, bling=saldo, separados=sep,
+                                 div_id=did, por=eu, trava_por=None, trava_em=None, msg=erro)
+            except Exception:
+                pass
+        item = {"id": sid, "sku": sku, "nome": nome, "qtd": q, "bate": bate, "div_id": did, "por": eu, "em": agora}
+        if _gestor():
+            item.update({"bling": saldo, "separados": sep, "msg": erro})
+        return jsonify({"ok": True, "bate": bate, "item": item})
+
     @bp.post("/inventario/geral/<int:gid>/devolver")
     @login_required
     def inventario_geral_devolver(gid):
