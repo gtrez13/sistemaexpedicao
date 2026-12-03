@@ -10,7 +10,7 @@ Para UM SKU junta tudo o que o robô vai cruzar e mostra o que cada fonte devolv
      tela faz para carregar os lançamentos (é daí que vem o histórico que a API pública não dá)
 
     venv/bin/python -u sonda_investigar.py --lista            (divergências abertas do inventário, para escolher o SKU)
-    venv/bin/python -u sonda_investigar.py SKU [--dias 180] [--tela]
+    venv/bin/python -u sonda_investigar.py SKU [--dias 180] [--tela] [--so-tela]   (--so-tela: só o robô no Bling)
 Saída também em downloads/investigar/<SKU>_<data>/ (fotos, texto da tela, chamadas)."""
 import json
 import os
@@ -54,7 +54,8 @@ if not a or a[0].startswith("-"):
     print(__doc__); sys.exit(2)
 SKU = a[0].strip()
 DIAS = int(a[a.index("--dias") + 1]) if "--dias" in a else 180
-TELA = "--tela" in a
+SO_TELA = "--so-tela" in a
+TELA = "--tela" in a or SO_TELA
 INI = datetime.now(BRT) - timedelta(days=DIAS)
 PASTA = os.path.join(BASE, "downloads", "investigar", f"{re.sub(r'[^A-Za-z0-9_-]', '_', SKU)}_{datetime.now(BRT):%Y%m%d_%H%M%S}")
 os.makedirs(PASTA, exist_ok=True)
@@ -122,7 +123,7 @@ if pid:
         p("erro saldos:", e)
 
 sec("1b. BLING — a API pública lista movimentações? (testa endpoints)")
-if pid:
+if pid and not SO_TELA:
     ini_s, fim_s = INI.strftime("%Y-%m-%d"), datetime.now(BRT).strftime("%Y-%m-%d")
     cands = [
         ("/estoques", {"idProduto": pid}),
@@ -147,6 +148,8 @@ if pid:
 # ─────────────────────────── 3) Mercado Livre ───────────────────────────
 sec("3. MERCADO LIVRE — anúncios, vendas, Full")
 try:
+    if SO_TELA:
+        raise StopIteration("pulado (--so-tela)")
     from services.ml_service import MercadoLivreService
     ml = MercadoLivreService()
     uid = ml.user_id
@@ -229,6 +232,8 @@ try:
             p(f"      {curto(x, 400)}")
         for x in [r for r in res if "INBOUND" in str(r.get("type", "")).upper()][:6]:
             p(f"      ENTRADA NO FULL: {curto(x, 400)}")
+except StopIteration as e:
+    p(str(e))
 except Exception as e:
     p("erro ML:", e)
 
@@ -236,6 +241,8 @@ except Exception as e:
 sec("4. WMS — tabelas que citam o SKU")
 pares = []
 try:
+    if SO_TELA:
+        raise RuntimeError("pulado (--so-tela)")
     with _db() as c:
         cols = c.execute("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema='public' "
                          "AND (LOWER(column_name) LIKE ? OR column_name IN ('codigo','codigo_produto'))", ("%sku%",)).fetchall()
@@ -335,14 +342,26 @@ if TELA and pid:
             # ── Controle de Estoques: é onde o Bling mostra os lançamentos (a tela do produto manda ir para lá) ──
             n2 = len(chamadas)
             try:
-                page.locator("text=Estoque").first.hover(timeout=5000)
-                page.wait_for_timeout(1200)
+                nav = page.locator(".NavItem-label", has_text=re.compile(r"^\s*Estoque\s*$"))
+                if not nav.count():
+                    nav = page.locator(".NavItem-label", has_text="Estoque")
+                nav.first.click(timeout=8000, force=True)
+                page.wait_for_timeout(1500)
+                page.screenshot(path=os.path.join(PASTA, "4_menu_estoque.png"))
                 links = page.eval_on_selector_all("a", "els => els.filter(e => e.offsetParent !== null).map(e => [e.innerText.trim(), e.href]).filter(x => x[0] && x[0].length < 60)")
+                if not [l for l in links if re.search(r"controle", l[0], re.I)]:      # submenu sem <a>: pega qualquer item visível
+                    itens = page.eval_on_selector_all("[class*=NavItem] *, [role=menuitem], li", "els => els.filter(e => e.offsetParent !== null && e.children.length === 0).map(e => [e.innerText.trim(), e.closest('a') ? e.closest('a').href : ''])")
+                    links += [x for x in itens if x[0] and len(x[0]) < 60]
                 menu = [l for l in links if re.search(r"estoque|invent|lan[çc]a|movimen|dep[óo]sito", l[0], re.I)]
                 p(f"   menu Estoque: {menu[:20]}")
                 alvo = next((l for l in menu if re.search(r"controle.*estoque", l[0], re.I)), None) or next((l for l in menu if re.search(r"estoque", l[0], re.I) and l[1]), None)
+                if alvo and not alvo[1]:
+                    page.get_by_text(alvo[0], exact=True).first.click(timeout=8000)
+                    page.wait_for_timeout(4000)
+                    alvo = (alvo[0], page.url)
                 if alvo and alvo[1]:
-                    page.goto(alvo[1], wait_until="domcontentloaded", timeout=60000)
+                    if page.url != alvo[1]:
+                        page.goto(alvo[1], wait_until="domcontentloaded", timeout=60000)
                     page.wait_for_timeout(5000)
                     p(f"   abri: {alvo[0]} -> {page.url}")
                     try:
@@ -366,39 +385,11 @@ if TELA and pid:
             except Exception as e:
                 p(f"   erro no Controle de Estoques: {str(e)[:150]}")
             for ch in chamadas[n2:]:
-                if "bling.com.br" in ch["url"] and "google" not in ch["url"]:
-                    p(f"   CE chamada: {ch['metodo']} {ch['status']} {ch['url'][:170]}")
-                    if re.search(r"lan[çc]a|movim|estoque", ch["url"], re.I):
-                        p(f"      resposta: {ch['resposta'][:500]}")
-            # rotas internas (mesma sessão da tela)
-            lotes = []
-            for ch in chamadas:
-                lotes += re.findall(r"idsLotes%5B%5D=(\d+)", ch["url"])
-            lotes = sorted(set(lotes))
-            q_lotes = "&".join(f"idsLotes%5B%5D={x}" for x in lotes)
-            hoje = datetime.now(BRT).strftime("%Y-%m-%d")
-            ini_s = INI.strftime("%Y-%m-%d")
-            cands = [f"/Api/v3/produtos/lotes/lancamentos?{q_lotes}" if lotes else None,
-                     f"/Api/v3/produtos/lotes/lancamentos?{q_lotes}&pagina=1&limite=100" if lotes else None,
-                     f"/Api/v3/estoques/lancamentos?idProduto={pid}",
-                     f"/Api/v3/estoques/lancamentos?idsProdutos%5B%5D={pid}&dataInicial={ini_s}&dataFinal={hoje}",
-                     f"/Api/v3/estoques/movimentacoes?idProduto={pid}",
-                     f"/Api/v3/produtos/{pid}/estoques/lancamentos",
-                     f"/Api/v3/produtos/{pid}/lancamentos",
-                     f"/Api/v3/produtos/estoques/lancamentos?idProduto={pid}",
-                     f"/Api/v3/estoques/{pid}/lancamentos",
-                     f"/Api/v3/produtos/{pid}/estoque"]
-            p("   --- rotas internas do Bling (sessão da tela) ---")
-            for cu in [x for x in cands if x]:
-                try:
-                    rr = page.request.get("https://www.bling.com.br" + cu, timeout=30000)
-                    corpo = rr.text()
-                    p(f"   GET {cu[:120]} -> {rr.status} {corpo[:260]!r}")
-                    if rr.status == 200:
-                        nome = re.sub(r"[^A-Za-z0-9]+", "_", cu)[:80]
-                        open(os.path.join(PASTA, f"4_{nome}.json"), "w", encoding="utf-8").write(corpo)
-                except Exception as e:
-                    p(f"   GET {cu[:120]} -> erro {str(e)[:120]}")
+                if "bling.com.br" in ch["url"] and "google" not in ch["url"] and "schemavalidacao" not in ch["url"]:
+                    p(f"   CE chamada: {ch['metodo']} {ch['status']} {ch['url'][:200]}")
+                    if ch["resposta"].startswith("{") and len(ch["resposta"]) > 80:
+                        p(f"      resposta: {ch['resposta'][:600]}")
+            json.dump(chamadas[n2:], open(os.path.join(PASTA, "5_chamadas_controle_estoque.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
             json.dump(chamadas, open(os.path.join(PASTA, "3_chamadas.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
             p(f"{len(chamadas)} chamadas internas da tela ({len(chamadas) - n0} depois de abrir a aba Estoque):")
             for ch in chamadas[n0:][:25]:
