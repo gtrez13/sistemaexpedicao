@@ -1155,6 +1155,13 @@ def registrar(bp):
     except Exception as e:                     # sem o arquivo: o cadastro continua como era
         import logging
         logging.getLogger("gunicorn.error").warning("[convites] não carregou: %s", e)
+    # robô investigador de estoque errado (03/12): laudo das divergências do inventário, em segundo plano
+    try:
+        import investigar_routes
+        investigar_routes.registrar(bp)
+    except Exception as e:
+        import logging
+        logging.getLogger("gunicorn.error").warning("[investiga] não carregou: %s", e)
 
     @bp.get("/tarefas")
     @login_required

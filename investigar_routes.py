@@ -1,0 +1,673 @@
+"""Robô investigador de estoque errado (Biel 03/12/2026).
+
+Quando o inventário fecha uma DIVERGÊNCIA (contou 2x e não bateu com o Bling), este módulo investiga sozinho, em
+segundo plano, por que o Bling está errado — o operador já pega a próxima contagem. O laudo aparece na tela de
+divergências. O robô NÃO mexe no estoque do Bling: só explica; quem corrige é o admin (botões que já existem).
+
+O que ele cruza, por SKU, nos últimos INV_INVESTIGA_DIAS (180) dias:
+  1) LANÇAMENTOS do Bling (entrada/saída/balanço, com origem: pedido, NF, balanço manual) — a API pública não tem;
+     vem da rota interna que a tela "Controle de Estoques" usa, com a sessão do robô (bling_state.json).
+  2) Saldo por depósito (Local, FULL ...) e lotes (soma dos lotes x saldo do depósito).
+  3) Mercado Livre: anúncios do SKU, estoque real no Full, operações do Full (entradas/vendas/retiradas) em fatias de 60 d.
+  4) WMS: o que foi expedido (etq_uso / pedidos CONCLUIDO) e o que saiu em remessa Full.
+E escreve achados do tipo:
+  - FULL_NEGATIVO: depósito Full negativo no Bling (remessa baixa o Local mas não entra no FULL; venda do Full baixa o FULL)
+  - LOTES_X_SALDO: soma dos lotes diferente do saldo do depósito (baixa não tira do lote)
+  - VENDA_SEM_BAIXA: pedido expedido no WMS sem saída correspondente no Bling
+  - BALANCO: balanços manuais no período (quem, quando, quanto)
+  - SAIDA_FULL_SEM_REMESSA: venda do Full no ML sem lançamento de saída no Bling
+  - KIT: produto é componente de kit (venda do kit baixa o componente) — contexto
+  - SEM_EXPLICACAO: o que sobrou da diferença
+
+Rotas (prefixo do blueprint /api):
+  GET  /inventario/laudos                         laudos (abertas por padrão; ?status=todas)
+  GET  /inventario/laudos/<divergencia_id>        laudo de uma divergência
+  POST /inventario/laudos/<divergencia_id>/rodar  investiga de novo agora
+  POST /inventario/laudos/sku                     {sku} investiga um SKU sem divergência (admin)
+  GET  /inventario/laudos/full-negativo           varredura: SKUs com depósito Full negativo (cache 6 h; ?forcar=1)
+
+.env: INV_INVESTIGA=1|0 (padrão 1), INV_INVESTIGA_DIAS=180, INV_INVESTIGA_INTERVALO=120 (s entre olhadas na fila)."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+from flask import jsonify, request
+from flask_login import current_user, login_required
+
+try:
+    from db import db_session
+except ImportError:                                            # pragma: no cover
+    from db.database import db_session
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BRT = timezone(timedelta(hours=-3))
+LIGADO = (os.environ.get("INV_INVESTIGA", "1") or "1").strip() not in ("0", "false", "False")
+DIAS = int(os.environ.get("INV_INVESTIGA_DIAS", "180") or 180)
+INTERVALO = int(os.environ.get("INV_INVESTIGA_INTERVALO", "120") or 120)
+_ok_tab = False
+_lk = threading.Lock()
+_rodando = {"id": None, "sku": None, "desde": 0}
+_th = None
+
+
+def _log(t):
+    print(f"[INVESTIGA] {t}", flush=True)
+
+
+def _agora():
+    return int(time.time())
+
+
+def _pg():
+    return bool(os.environ.get("DATABASE_URL"))
+
+
+def _tabelas():
+    global _ok_tab
+    if _ok_tab:
+        return
+    pk = "BIGSERIAL PRIMARY KEY" if _pg() else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    with db_session() as c:
+        c.execute(f"""CREATE TABLE IF NOT EXISTS inv_laudo (id {pk}, divergencia_id BIGINT, sku TEXT NOT NULL, sku_key TEXT, nome TEXT,
+            status TEXT NOT NULL DEFAULT 'fila', pedido_por TEXT, criado_em BIGINT, comecou_em BIGINT, terminou_em BIGINT,
+            dif DOUBLE PRECISION, explicado DOUBLE PRECISION, resumo TEXT, laudo TEXT, erro TEXT)""")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_inv_laudo_div ON inv_laudo (divergencia_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_inv_laudo_st ON inv_laudo (status, criado_em)")
+        c.execute("CREATE TABLE IF NOT EXISTS inv_cache (chave TEXT PRIMARY KEY, valor TEXT, em BIGINT)")
+    _ok_tab = True
+
+
+def _quem():
+    try:
+        return getattr(current_user, "username", None) or getattr(current_user, "email", None) or "?"
+    except Exception:
+        return "?"
+
+
+def _admin():
+    return str(getattr(current_user, "role", "") or "").lower() in ("admin", "administrador")
+
+
+def _gestor():
+    return str(getattr(current_user, "role", "") or "").lower() in ("admin", "administrador", "supervisor")
+
+
+def _ins(c, sql, args):
+    if _pg():
+        return c.execute(sql + " RETURNING id", args).fetchone()["id"]
+    c.execute(sql, args)
+    return c.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+
+
+def _key(s):
+    return re.sub(r"[^A-Z0-9]", "", str(s or "").upper())
+
+
+# ─────────────────────────── fila ───────────────────────────
+def pedir(c, sku, nome=None, divergencia_id=None, por="WMS"):
+    """Põe o SKU na fila (uma vez por divergência). Chamado pelo inventário quando a divergência nasce."""
+    _tabelas()
+    if divergencia_id is not None:
+        j = c.execute("SELECT id FROM inv_laudo WHERE divergencia_id=? AND status IN ('fila','rodando')", (divergencia_id,)).fetchone()
+        if j:
+            return j["id"]
+    return _ins(c, "INSERT INTO inv_laudo (divergencia_id, sku, sku_key, nome, status, pedido_por, criado_em) VALUES (?,?,?,?,?,?,?)",
+                (divergencia_id, sku, _key(sku), nome, "fila", por, _agora()))
+
+
+def _enfileirar_divergencias_abertas():
+    """Divergências abertas sem laudo entram na fila (pega as que nasceram antes do módulo existir)."""
+    with db_session() as c:
+        try:
+            rows = c.execute("""SELECT d.id, d.sku, d.nome FROM inv_divergencia d
+                                 WHERE d.status IN ('aberta','recontar') AND NOT EXISTS (SELECT 1 FROM inv_laudo l WHERE l.divergencia_id = d.id)
+                                 ORDER BY d.criado_em LIMIT 50""").fetchall()
+        except Exception:
+            return 0
+        for r in rows:
+            pedir(c, r["sku"], r["nome"], r["id"], "WMS")
+        return len(rows)
+
+
+def _worker():
+    while True:
+        try:
+            _tabelas()
+            _enfileirar_divergencias_abertas()
+            with db_session() as c:
+                r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY criado_em LIMIT 1").fetchone()
+                if r:
+                    c.execute("UPDATE inv_laudo SET status='rodando', comecou_em=? WHERE id=?", (_agora(), r["id"]))
+            if r:
+                _rodar(dict(r))
+                continue                                   # próximo da fila sem esperar
+        except Exception as e:
+            _log(f"worker: {type(e).__name__}: {e}")
+        time.sleep(INTERVALO)
+
+
+def ligar_worker():
+    global _th
+    if not LIGADO or _th:
+        return
+    _th = threading.Thread(target=_worker, name="investigador", daemon=True)
+    _th.start()
+    _log(f"ligado (janela {DIAS} d, olha a fila a cada {INTERVALO} s)")
+
+
+def _rodar(l):
+    _rodando.update({"id": l["id"], "sku": l["sku"], "desde": _agora()})
+    try:
+        laudo = investigar(l["sku"], l.get("divergencia_id"))
+        with db_session() as c:
+            c.execute("UPDATE inv_laudo SET status='pronto', terminou_em=?, dif=?, explicado=?, resumo=?, laudo=?, erro=NULL, nome=COALESCE(nome, ?) WHERE id=?",
+                      (_agora(), laudo.get("dif"), laudo.get("explicado"), laudo.get("resumo"), json.dumps(laudo, ensure_ascii=False, default=str),
+                       laudo.get("nome"), l["id"]))
+        _log(f"{l['sku']}: {laudo.get('resumo')}")
+    except Exception as e:
+        with db_session() as c:
+            c.execute("UPDATE inv_laudo SET status='erro', terminou_em=?, erro=? WHERE id=?", (_agora(), f"{type(e).__name__}: {e}"[:600], l["id"]))
+        _log(f"{l['sku']}: ERRO {type(e).__name__}: {e}")
+    finally:
+        _rodando.update({"id": None, "sku": None, "desde": 0})
+
+
+# ─────────────────────────── fontes ───────────────────────────
+def _bling():
+    from services.bling_service import BlingService
+    return BlingService()
+
+
+def _deposito_local():
+    return str(os.environ.get("BLING_DEPOSITO_ID") or os.environ.get("BLING_DEPOSITO_LOCAL_ID") or "10488672491").strip()
+
+
+def _depositos(bs):
+    out = {}
+    try:
+        r = bs._get("/depositos", params={"limite": 100})
+        for d in (r.json() or {}).get("data") or []:
+            out[str(d.get("id"))] = d.get("descricao") or ""
+    except Exception:
+        pass
+    return out
+
+
+def _produto(bs, sku):
+    r = bs._get("/produtos", params={"codigo": sku, "limite": 10})
+    lst = [x for x in ((r.json() or {}).get("data") or []) if _key(x.get("codigo")) == _key(sku)]
+    if not lst:
+        raise LookupError(f"produto {sku} não existe no Bling")
+    pid = int(lst[0]["id"])
+    det = (bs._get_json(f"/produtos/{pid}") or {}).get("data") or {}
+    return pid, det
+
+
+def _saldos(bs, pid):
+    s = bs._get("/estoques/saldos", params=[("idsProdutos[]", str(pid))])
+    out = {}
+    for row in (s.json() or {}).get("data") or []:
+        for d in row.get("depositos") or []:
+            out[str(d.get("id"))] = float(d.get("saldoFisico") or 0)
+    return out
+
+
+def _lotes_bling(c, sku):
+    try:
+        rows = c.execute("SELECT lote, validade, saldo FROM fefo_lote WHERE sku_key=?", (_key(sku),)).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
+
+
+def _kits_que_usam(bs, pid, sku):
+    """Kits do Bling que têm este SKU como componente (cache full_kit/receb_kits do WMS; senão busca por nome)."""
+    out = []
+    try:
+        with db_session() as c:
+            r = c.execute("SELECT dados FROM receb_kits WHERE sku_key=?", (_key(sku),)).fetchone()
+            if r and r["dados"]:
+                for k in json.loads(r["dados"]):
+                    out.append({"sku": k.get("sku"), "nome": k.get("nome"), "qtd": k.get("qtd")})
+    except Exception:
+        pass
+    return out
+
+
+def _lancamentos_bling(pid, deposito, desde):
+    """Lançamentos do Controle de Estoques do Bling (rota interna, sessão do robô). -> lista ou lança erro com motivo."""
+    from playwright.sync_api import sync_playwright
+    from services.bling_entrada_robo import UA, _Tela
+    est = os.path.join(BASE_DIR, "bling_state.json")
+    out = []
+    with sync_playwright() as pw:
+        b = pw.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
+        ctx = b.new_context(storage_state=est if os.path.exists(est) else None, user_agent=UA, locale="pt-BR", viewport={"width": 1400, "height": 900})
+        page = ctx.new_page()
+        try:
+            page.goto(f"https://www.bling.com.br/estoque.php?buscaid={pid}", wait_until="domcontentloaded", timeout=60000)
+            _Tela().garantir_logado(page)
+            if "estoque.php" not in page.url:
+                page.goto(f"https://www.bling.com.br/estoque.php?buscaid={pid}", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(1500)
+            for dep in ([deposito] if deposito else [""]):
+                for pag in range(1, 40):
+                    url = (f"https://www.bling.com.br/Api/v3/estoques/list/lancamentos?criterio=ultimos&idProduto={pid}"
+                           f"&idDeposito={dep}&pagina={pag}&dataIni=&dataFim=&tipoLancamento=&tipoOrigem=")
+                    rr = page.request.get(url, timeout=40000)
+                    if rr.status != 200:
+                        raise RuntimeError(f"lançamentos do Bling: HTTP {rr.status} {rr.text()[:150]}")
+                    dj = rr.json() or {}
+                    lst = dj.get("data") if isinstance(dj.get("data"), list) else (dj.get("data") or {}).get("data") or []
+                    if not lst:
+                        break
+                    parou = False
+                    for x in lst:
+                        dt = _dt_br(x.get("data"))
+                        item = {"id": str(x.get("id")), "em": dt.isoformat() if dt else x.get("data"), "es": x.get("es"),
+                                "entrada": _num(x.get("entrada")), "saida": _num(x.get("saida")), "balanco": _num(x.get("balanco")),
+                                "qtd": _num(x.get("quantidade")), "saldo_anterior": _num(x.get("saldoAnterior")),
+                                "deposito": str(x.get("idDeposito") or dep), "obs": (x.get("obs") or "")[:200],
+                                "origem": _origem(x), "usuario": x.get("usuario") or x.get("nomeUsuario") or ""}
+                        out.append(item)
+                        if dt and dt < desde:
+                            parou = True
+                    if parou or len(lst) < 20:
+                        break
+                    page.wait_for_timeout(250)
+            try:
+                ctx.storage_state(path=est)
+            except Exception:
+                pass
+        finally:
+            b.close()
+    return out
+
+
+def _origem(x):
+    lo = x.get("linkOrigem") or {}
+    if isinstance(lo, dict):
+        for k, v in lo.items():
+            if isinstance(v, dict):
+                return {"tipo": v.get("tipo") or k, "numero": str(v.get("numero") or ""), "titulo": (v.get("title") or "")[:160]}
+    te = str(x.get("tipoEntrada") or "")
+    return {"tipo": {"B": "Balanço", "M": "Manual", "D": "Documento"}.get(te, te or "?"), "numero": str(x.get("idOrigem") or ""), "titulo": ""}
+
+
+def _dt_br(s):
+    try:
+        return datetime.strptime(str(s)[:19], "%d/%m/%Y %H:%M:%S").replace(tzinfo=BRT)
+    except Exception:
+        try:
+            return datetime.strptime(str(s)[:10], "%d/%m/%Y").replace(tzinfo=BRT)
+        except Exception:
+            return None
+
+
+def _num(v):
+    try:
+        return float(str(v).replace(".", "").replace(",", ".")) if isinstance(v, str) and "," in str(v) else float(v or 0)
+    except Exception:
+        return 0.0
+
+
+def _ml():
+    try:
+        from services.ml_service import MercadoLivreService
+        return MercadoLivreService()
+    except Exception:
+        return None
+
+
+def _ml_full(ml, sku, desde):
+    """Anúncios do SKU, estoque no Full e operações do Full (60 d por consulta)."""
+    out = {"anuncios": [], "full": {}, "operacoes": [], "erro": None}
+    if not ml:
+        out["erro"] = "ML não configurado"
+        return out
+    uid = ml.user_id
+    r = ml._request("GET", f"/users/{uid}/items/search", params={"seller_sku": sku, "limit": 50})
+    ids = (r.json() or {}).get("results") or [] if r is not None and r.status_code == 200 else []
+    invs = set()
+    for iid in ids[:20]:
+        it = ml._request("GET", f"/items/{iid}")
+        it = it.json() if it is not None and it.status_code == 200 else {}
+        inv = it.get("inventory_id")
+        vinv = [v.get("inventory_id") for v in it.get("variations") or [] if v.get("inventory_id")]
+        out["anuncios"].append({"id": iid, "titulo": (it.get("title") or "")[:70], "status": it.get("status"),
+                                "logistica": (it.get("shipping") or {}).get("logistic_type"), "inventory_id": inv})
+        for x in [inv] + vinv:
+            if x:
+                invs.add(x)
+        time.sleep(0.1)
+    for inv in sorted(invs):
+        st = ml._request("GET", f"/inventories/{inv}/stock/fulfillment")
+        if st is not None and st.status_code == 200:
+            j = st.json() or {}
+            out["full"][inv] = {"total": j.get("total"), "disponivel": j.get("available_quantity"), "indisponivel": j.get("not_available_quantity")}
+        t0, hoje = desde, datetime.now(BRT)
+        while t0.date() < hoje.date():
+            t1 = min(t0 + timedelta(days=59), hoje)
+            if t1.date() <= t0.date():
+                break
+            off = 0
+            while True:
+                op = ml._request("GET", "/stock/fulfillment/operations/search", params={
+                    "seller_id": uid, "inventory_id": inv, "date_from": t0.strftime("%Y-%m-%d"), "date_to": t1.strftime("%Y-%m-%d"),
+                    "limit": 100, "offset": off})
+                if op is None or op.status_code != 200:
+                    out["erro"] = f"operações do Full: HTTP {getattr(op, 'status_code', '?')} {getattr(op, 'text', '')[:120]}"
+                    break
+                dj = op.json() or {}
+                lote = dj.get("results") or []
+                for x in lote:
+                    out["operacoes"].append({"inv": inv, "em": x.get("date_created"), "tipo": x.get("type"),
+                                             "qtd": int(((x.get("detail") or {}).get("available_quantity")) or 0),
+                                             "ref": "; ".join(f"{e.get('type')}={e.get('value')}" for e in x.get("external_references") or [])})
+                off += len(lote)
+                if not lote or off >= int((dj.get("paging") or {}).get("total") or 0):
+                    break
+                time.sleep(0.15)
+            t0 = t1 + timedelta(days=1)
+            time.sleep(0.15)
+    return out
+
+
+def _wms_saidas(c, sku, desde_ts):
+    """O que o WMS expediu desse SKU: pedidos CONCLUIDO (com quantidade) + remessas Full enviadas."""
+    out = {"pedidos": [], "full": []}
+    try:
+        rows = c.execute("""SELECT p.ml_id, p.origem, p.logistic_type, p.status, p.atualizado_em, pp.quantidade, pp.quantidade_bipada
+                              FROM pedido_produtos pp JOIN produtos pr ON pr.id = pp.produto_id JOIN pedidos p ON p.id = pp.pedido_id
+                             WHERE UPPER(pr.sku) = UPPER(?) AND p.status IN ('CONCLUIDO','ARQUIVADO') ORDER BY p.atualizado_em DESC LIMIT 500""", (sku,)).fetchall()
+        for r in rows:
+            out["pedidos"].append({"pedido": r["ml_id"], "origem": r["origem"] or "ML", "logistica": r["logistic_type"], "status": r["status"],
+                                   "qtd": float(r["quantidade"] or 0), "em": str(r["atualizado_em"] or "")})
+    except Exception as e:
+        out["erro_pedidos"] = str(e)[:150]
+    try:
+        rows = c.execute("""SELECT r.id, r.frete, r.status, r.enviada_em, i.qtd, i.separado, i.etiquetado FROM full_itens i
+                             JOIN full_remessas r ON r.id = i.remessa_id WHERE UPPER(i.sku) = UPPER(?) ORDER BY r.id DESC LIMIT 100""", (sku,)).fetchall()
+        for r in rows:
+            out["full"].append({"remessa": r["id"], "frete": r["frete"], "status": r["status"], "qtd": float(r["qtd"] or 0),
+                                "separado": float(r["separado"] or 0), "em": str(r["enviada_em"] or "")})
+    except Exception:
+        pass
+    return out
+
+
+# ─────────────────────────── a investigação ───────────────────────────
+def investigar(sku, divergencia_id=None):
+    desde = datetime.now(BRT) - timedelta(days=DIAS)
+    bs = _bling()
+    deps = _depositos(bs)
+    local = _deposito_local()
+    pid, det = _produto(bs, sku)
+    nome = det.get("nome") or sku
+    saldos = _saldos(bs, pid)
+    achados, fontes, avisos = [], {}, []
+    real_full, full_neg = None, {}
+
+    div = None
+    if divergencia_id:
+        with db_session() as c:
+            r = c.execute("SELECT * FROM inv_divergencia WHERE id=?", (divergencia_id,)).fetchone()
+            div = dict(r) if r else None
+    contado = float(div["contado"] or 0) if div else None
+    separados = float(div["separados"] or 0) if div else 0.0
+    bling_local = saldos.get(local, 0.0)
+    dif = (contado + separados - bling_local) if contado is not None else None     # >0 tem mais no galpão; <0 falta no galpão
+    fontes["saldos"] = {deps.get(k, k): v for k, v in saldos.items()}
+    fontes["contagem"] = {"contado": contado, "separados": separados, "bling_local": bling_local, "dif": dif}
+
+    # 1) Full negativo
+    full_neg = {deps.get(k, k): v for k, v in saldos.items() if k != local and re.search(r"full|fulfil|amazon|b2w", deps.get(k, ""), re.I) and v < 0}
+    if full_neg:
+        achados.append({"tipo": "FULL_NEGATIVO", "qtd": sum(full_neg.values()), "grave": True,
+                        "texto": f"Depósito de Full negativo no Bling: {', '.join(f'{k} = {v:g}' for k, v in full_neg.items())}. "
+                                 "A remessa baixa o Local mas não dá entrada no FULL; a venda do Full baixa o FULL. "
+                                 "Não é falta no galpão: é o FULL do Bling que precisa ser alinhado com o estoque real do ML."})
+
+    # 2) lotes x saldo
+    with db_session() as c:
+        lotes = _lotes_bling(c, sku)
+        saidas = _wms_saidas(c, sku, int(desde.timestamp()))
+    if lotes:
+        soma = sum(float(x.get("saldo") or 0) for x in lotes)
+        fontes["lotes"] = lotes
+        if abs(soma - bling_local) > 0.5:
+            achados.append({"tipo": "LOTES_X_SALDO", "qtd": soma - bling_local, "grave": False,
+                            "texto": f"Soma dos lotes no Bling = {soma:g}, saldo do depósito Local = {bling_local:g}: as saídas estão baixando o "
+                                     "depósito sem baixar o lote (lotes {', '.join(str(x.get('lote')) for x in lotes)})."})
+
+    # 3) kits
+    kits = _kits_que_usam(bs, pid, sku)
+    if kits:
+        fontes["kits"] = kits
+        achados.append({"tipo": "KIT", "qtd": 0, "grave": False,
+                        "texto": "É componente de kit: " + "; ".join(f"{k.get('nome')} ({k.get('sku')}) usa {float(k.get('qtd') or 0):g}" for k in kits)
+                                 + ". Cada venda do kit baixa o componente; no Full isso vira saída grande de uma vez."})
+
+    # 4) lançamentos do Bling (robô)
+    lanc, erro_lanc = [], None
+    try:
+        lanc = _lancamentos_bling(pid, local, desde)
+    except Exception as e:
+        erro_lanc = f"{type(e).__name__}: {e}"[:300]
+        avisos.append(f"Não li os lançamentos do Bling: {erro_lanc}")
+    fontes["lancamentos_n"] = len(lanc)
+    if lanc:
+        fontes["lancamentos"] = lanc[:300]
+        bal = [x for x in lanc if (x.get("es") or "").upper() == "B" or x.get("balanco") or (x.get("origem") or {}).get("tipo", "").lower().startswith("balan")]
+        if bal:
+            tot = sum((x.get("balanco") or x.get("qtd") or 0) for x in bal)
+            achados.append({"tipo": "BALANCO", "qtd": tot, "grave": True,
+                            "texto": f"{len(bal)} balanço(s) manual(is) no período: " + "; ".join(
+                                f"{(x.get('em') or '')[:10]} {x.get('usuario') or ''} saldo {x.get('saldo_anterior'):g} -> {(x.get('balanco') or x.get('qtd') or 0):g}"
+                                for x in bal[:8]) + (" …" if len(bal) > 8 else "")})
+        # venda sem baixa: pedidos expedidos no WMS cujo número não aparece como origem de saída no Bling
+        orig_nums = {(x.get("origem") or {}).get("numero") for x in lanc if (x.get("saida") or 0) > 0}
+        orig_titulos = " ".join((x.get("origem") or {}).get("titulo", "") for x in lanc if (x.get("saida") or 0) > 0)
+        sem = []
+        for p in saidas["pedidos"]:
+            mlid = str(p.get("pedido") or "")
+            if not mlid:
+                continue
+            if mlid in orig_nums or mlid in orig_titulos:
+                continue
+            if str(p.get("origem")).upper() == "COMERCIAL" and mlid in orig_nums:
+                continue
+            sem.append(p)
+        if sem:
+            q = sum(p["qtd"] for p in sem)
+            achados.append({"tipo": "VENDA_SEM_BAIXA", "qtd": -q, "grave": True,
+                            "texto": f"{len(sem)} pedido(s) expedido(s) pelo WMS ({q:g} un.) sem saída com esse número nos lançamentos do Bling: "
+                                     + ", ".join(f"{p['pedido']} ({p['origem']}, {p['qtd']:g})" for p in sem[:10]) + (" …" if len(sem) > 10 else "")
+                                     + ". Confira no Bling se o pedido lançou estoque (pode ter lançado pela NF, com outro número)."})
+    fontes["wms_saidas"] = {"pedidos_n": len(saidas["pedidos"]), "full": saidas["full"][:20]}
+
+    # 5) ML / Full
+    try:
+        mlf = _ml_full(_ml(), sku, desde)
+        fontes["ml"] = {"anuncios": mlf["anuncios"], "full": mlf["full"], "operacoes_n": len(mlf["operacoes"]), "erro": mlf.get("erro")}
+        if mlf.get("erro"):
+            avisos.append(mlf["erro"])
+        por_tipo = {}
+        for o in mlf["operacoes"]:
+            por_tipo[o["tipo"]] = por_tipo.get(o["tipo"], 0) + o["qtd"]
+        fontes["ml"]["operacoes_por_tipo"] = por_tipo
+        vend_full = -por_tipo.get("SALE_CONFIRMATION", 0) + por_tipo.get("SALE_CANCELATION", 0) + por_tipo.get("SALE_DELIVERY_CANCELATION", 0)
+        entr_full = por_tipo.get("TRANSFER_DELIVERY", 0)
+        real_full = sum(float((v or {}).get("total") or 0) for v in mlf["full"].values())
+        full_bling = sum(v for k, v in saldos.items() if re.search(r"full mercado|full ml|mercado livre", deps.get(k, ""), re.I))
+        if mlf["full"]:
+            achados.append({"tipo": "FULL_ML", "qtd": real_full - full_bling, "grave": bool(full_neg),
+                            "texto": f"Estoque real no Full (ML) = {real_full:g}; depósito FULL do Bling = {full_bling:g}. No período entraram {entr_full:g} no Full "
+                                     f"e saíram {vend_full:g} por venda. Para alinhar: balanço de {real_full:g} no depósito FULL do Bling (não mexe no Local)."})
+        if full_neg and lanc:
+            sa_full = [x for x in lanc if (x.get("saida") or 0) > 0 and re.search(r"full|fulfil", ((x.get("origem") or {}).get("titulo") or "") + x.get("obs", ""), re.I)]
+            if sa_full:
+                fontes["saidas_full_no_local"] = sa_full[:20]
+    except Exception as e:
+        avisos.append(f"ML: {type(e).__name__}: {e}"[:200])
+
+    # 6) o que sobrou
+    explicado = 0.0
+    if dif is not None:
+        for a in achados:
+            if a["tipo"] in ("VENDA_SEM_BAIXA", "BALANCO"):
+                explicado += a["qtd"]
+        resto = dif - explicado
+        if abs(resto) >= 1:
+            achados.append({"tipo": "SEM_EXPLICACAO", "qtd": resto, "grave": True,
+                            "texto": f"{abs(resto):g} unidade(s) {'a mais no galpão' if resto > 0 else 'a menos no galpão'} sem explicação nos registros: "
+                                     "pode ser saída sem bip (retirada manual, amostra, quebra) ou contagem errada."})
+    graves = [a for a in achados if a.get("grave")]
+    if dif is None:
+        resumo = f"{len(achados)} achado(s)" + (f"; principal: {graves[0]['tipo']}" if graves else "")
+    else:
+        resumo = (f"Diferença {dif:+g} (contado {contado:g}+{separados:g} x Bling {bling_local:g}); explicado {explicado:+g}"
+                  + (f"; principal: {graves[0]['tipo']}" if graves else "") + (f"; {len(avisos)} aviso(s)" if avisos else ""))
+    return {"sku": sku, "nome": nome, "produto_id": pid, "dias": DIAS, "em": datetime.now(BRT).isoformat(),
+            "dif": dif, "explicado": explicado if dif is not None else None, "resumo": resumo,
+            "achados": achados, "avisos": avisos, "fontes": fontes,
+            "sugestao": _sugestao(achados, real_full, full_neg)}
+
+
+def _sugestao(achados, real_full, full_neg):
+    s = []
+    tipos = {a["tipo"] for a in achados}
+    if "FULL_NEGATIVO" in tipos and real_full is not None:
+        s.append(f"Balanço do depósito FULL do Bling para {real_full:g} (estoque real do ML). Não altera o Local.")
+    if "VENDA_SEM_BAIXA" in tipos:
+        s.append("Conferir os pedidos listados no Bling: se não lançaram estoque, lançar a saída (ou aceitar a contagem).")
+    if "BALANCO" in tipos:
+        s.append("Olhar os balanços manuais: quem fez e por quê; se foi indevido, o admin põe a contagem no Bling.")
+    if "LOTES_X_SALDO" in tipos:
+        s.append("Pedir ao Bling/ajustar lotes: baixas sem lote deixam o FEFO errado (não muda a quantidade total).")
+    if "SEM_EXPLICACAO" in tipos:
+        s.append("Pôr a contagem no Bling (botão da divergência) e registrar a perda/sobra.")
+    return s
+
+
+# ─────────────────────────── varredura Full negativo ───────────────────────────
+def varrer_full_negativo(forcar=False):
+    _tabelas()
+    with db_session() as c:
+        r = c.execute("SELECT valor, em FROM inv_cache WHERE chave='full_negativo'").fetchone()
+        if r and not forcar and _agora() - int(r["em"] or 0) < 6 * 3600:
+            return json.loads(r["valor"])
+    bs = _bling()
+    deps = _depositos(bs)
+    local = _deposito_local()
+    full = {k for k, v in deps.items() if re.search(r"full|fulfil|amazon|b2w", v, re.I)}
+    prods, pag = [], 1
+    while pag < 60:
+        d = bs._get_json("/produtos", params={"pagina": pag, "limite": 100, "criterio": 2, "tipo": "P"}) or {}
+        lst = d.get("data") or []
+        prods += [x for x in lst if str(x.get("formato") or "S") == "S"]
+        if len(lst) < 100:
+            break
+        pag += 1
+        time.sleep(0.34)
+    ruins = []
+    for i in range(0, len(prods), 50):
+        lote = prods[i:i + 50]
+        por_id = {str(x["id"]): x for x in lote}
+        s = bs._get("/estoques/saldos", params=[("idsProdutos[]", str(x["id"])) for x in lote])
+        for row in (s.json() or {}).get("data") or []:
+            pr = row.get("produto") or {}
+            dd = {str(x.get("id")): float(x.get("saldoFisico") or 0) for x in row.get("depositos") or []}
+            neg = {deps[k]: v for k, v in dd.items() if k in full and v < 0}
+            if neg:
+                px = por_id.get(str(pr.get("id")), {})
+                ruins.append({"sku": pr.get("codigo") or px.get("codigo"), "nome": px.get("nome", ""), "local": dd.get(local, 0),
+                              "full_negativo": sum(neg.values()), "detalhe": neg})
+        time.sleep(0.34)
+    ruins.sort(key=lambda x: x["full_negativo"])
+    out = {"em": _agora(), "produtos": len(prods), "n": len(ruins), "soma": sum(x["full_negativo"] for x in ruins), "itens": ruins}
+    with db_session() as c:
+        c.execute("DELETE FROM inv_cache WHERE chave='full_negativo'")
+        c.execute("INSERT INTO inv_cache (chave, valor, em) VALUES (?,?,?)", ("full_negativo", json.dumps(out, ensure_ascii=False), _agora()))
+    return out
+
+
+# ─────────────────────────── rotas ───────────────────────────
+def registrar(bp):
+    _tabelas()
+    ligar_worker()
+
+    @bp.get("/inventario/laudos")
+    @login_required
+    def laudos_listar():
+        if not _gestor():
+            return jsonify({"error": "Só admin ou supervisor."}), 403
+        st = request.args.get("status") or "abertas"
+        with db_session() as c:
+            if st == "todas":
+                rows = c.execute("SELECT * FROM inv_laudo ORDER BY criado_em DESC LIMIT 200").fetchall()
+            else:
+                rows = c.execute("""SELECT l.* FROM inv_laudo l LEFT JOIN inv_divergencia d ON d.id = l.divergencia_id
+                                     WHERE d.id IS NULL OR d.status IN ('aberta','recontar') ORDER BY l.criado_em DESC LIMIT 200""").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["laudo"] = json.loads(d["laudo"]) if d.get("laudo") else None
+            if d["laudo"]:
+                d["laudo"].pop("fontes", None)               # a lista não leva as fontes (pesado); o detalhe leva
+            out.append(d)
+        return jsonify({"laudos": out, "rodando": dict(_rodando), "ligado": LIGADO, "dias": DIAS})
+
+    @bp.get("/inventario/laudos/full-negativo")
+    @login_required
+    def laudos_full_negativo():
+        if not _gestor():
+            return jsonify({"error": "Só admin ou supervisor."}), 403
+        try:
+            return jsonify(varrer_full_negativo(forcar=request.args.get("forcar") == "1"))
+        except Exception as e:
+            return jsonify({"error": f"{type(e).__name__}: {e}"[:300]}), 500
+
+    @bp.get("/inventario/laudos/<int:did>")
+    @login_required
+    def laudo_ver(did):
+        if not _gestor():
+            return jsonify({"error": "Só admin ou supervisor."}), 403
+        with db_session() as c:
+            r = c.execute("SELECT * FROM inv_laudo WHERE divergencia_id=? ORDER BY id DESC LIMIT 1", (did,)).fetchone() \
+                or c.execute("SELECT * FROM inv_laudo WHERE id=?", (did,)).fetchone()
+        if not r:
+            return jsonify({"laudo": None})
+        d = dict(r)
+        d["laudo"] = json.loads(d["laudo"]) if d.get("laudo") else None
+        return jsonify({"laudo": d, "rodando": dict(_rodando)})
+
+    @bp.post("/inventario/laudos/<int:did>/rodar")
+    @login_required
+    def laudo_rodar(did):
+        if not _gestor():
+            return jsonify({"error": "Só admin ou supervisor."}), 403
+        with db_session() as c:
+            dv = c.execute("SELECT * FROM inv_divergencia WHERE id=?", (did,)).fetchone()
+            if not dv:
+                return jsonify({"error": "divergência não existe"}), 404
+            c.execute("UPDATE inv_laudo SET status='velho' WHERE divergencia_id=? AND status IN ('fila','rodando','pronto','erro')", (did,))
+            lid = pedir(c, dv["sku"], dv["nome"], did, _quem())
+        return jsonify({"success": True, "laudo_id": lid, "fila": True})
+
+    @bp.post("/inventario/laudos/sku")
+    @login_required
+    def laudo_sku():
+        if not _admin():
+            return jsonify({"error": "Só admin."}), 403
+        sku = str((request.get_json(silent=True) or {}).get("sku") or "").strip()
+        if not sku:
+            return jsonify({"error": "sku"}), 400
+        with db_session() as c:
+            lid = pedir(c, sku, None, None, _quem())
+        return jsonify({"success": True, "laudo_id": lid})
