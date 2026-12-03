@@ -556,6 +556,62 @@ def _sugestao(achados, real_full, full_neg):
 
 
 # ─────────────────────────── varredura Full negativo ───────────────────────────
+def _catalogo_saldos(forcar=False):
+    """Todos os produtos simples ativos do Bling com saldo por depósito (cache 6 h): [{sku, nome, id, saldos{dep_id: n}}]."""
+    with db_session() as c:
+        r = c.execute("SELECT valor, em FROM inv_cache WHERE chave='catalogo_saldos'").fetchone()
+        if r and not forcar and _agora() - int(r["em"] or 0) < 6 * 3600:
+            return json.loads(r["valor"])
+    bs = _bling()
+    prods, pag = [], 1
+    while pag < 60:
+        d = bs._get_json("/produtos", params={"pagina": pag, "limite": 100, "criterio": 2, "tipo": "P"}) or {}
+        lst = d.get("data") or []
+        prods += [x for x in lst if str(x.get("formato") or "S") == "S"]
+        if len(lst) < 100:
+            break
+        pag += 1
+        time.sleep(0.34)
+    out = []
+    for i in range(0, len(prods), 50):
+        lote = prods[i:i + 50]
+        por_id = {str(x["id"]): x for x in lote}
+        s = bs._get("/estoques/saldos", params=[("idsProdutos[]", str(x["id"])) for x in lote])
+        for row in (s.json() or {}).get("data") or []:
+            pr = row.get("produto") or {}
+            px = por_id.get(str(pr.get("id")), {})
+            out.append({"sku": pr.get("codigo") or px.get("codigo"), "nome": px.get("nome", ""), "id": pr.get("id"),
+                        "saldos": {str(x.get("id")): float(x.get("saldoFisico") or 0) for x in row.get("depositos") or []}})
+        time.sleep(0.34)
+    with db_session() as c:
+        c.execute("DELETE FROM inv_cache WHERE chave='catalogo_saldos'")
+        c.execute("INSERT INTO inv_cache (chave, valor, em) VALUES (?,?,?)", ("catalogo_saldos", json.dumps(out, ensure_ascii=False), _agora()))
+    return out
+
+
+def varrer_sem_posicao(forcar=False):
+    """SKUs com saldo no depósito Local e SEM posição no mapa do galpão (Biel 03/12)."""
+    _tabelas()
+    local = _deposito_local()
+    cat = _catalogo_saldos(forcar)
+    with db_session() as c:
+        no_mapa = {r["sku_key"] for r in c.execute("SELECT DISTINCT sku_key FROM mapa_localizacao").fetchall()}
+        try:
+            extras = {r["sku_key"] for r in c.execute("SELECT DISTINCT sku_key FROM mapa_localizacao WHERE sku_key IS NOT NULL").fetchall()}
+            no_mapa |= extras
+        except Exception:
+            pass
+    itens = []
+    for x in cat:
+        if _key(x["sku"]) in no_mapa:
+            continue
+        loc = float((x.get("saldos") or {}).get(local, 0) or 0)
+        if loc > 0:
+            itens.append({"sku": x["sku"], "nome": x["nome"], "local": loc})
+    itens.sort(key=lambda z: -z["local"])
+    return {"em": _agora(), "produtos": len(cat), "n": len(itens), "unidades": sum(z["local"] for z in itens), "itens": itens}
+
+
 def varrer_full_negativo(forcar=False):
     _tabelas()
     with db_session() as c:
@@ -566,29 +622,14 @@ def varrer_full_negativo(forcar=False):
     deps = _depositos(bs)
     local = _deposito_local()
     full = {k for k, v in deps.items() if re.search(r"full|fulfil|amazon|b2w", v, re.I)}
-    prods, pag = [], 1
-    while pag < 60:
-        d = bs._get_json("/produtos", params={"pagina": pag, "limite": 100, "criterio": 2, "tipo": "P"}) or {}
-        lst = d.get("data") or []
-        prods += [x for x in lst if str(x.get("formato") or "S") == "S"]
-        if len(lst) < 100:
-            break
-        pag += 1
-        time.sleep(0.34)
+    cat = _catalogo_saldos(forcar)
+    prods = cat
     ruins = []
-    for i in range(0, len(prods), 50):
-        lote = prods[i:i + 50]
-        por_id = {str(x["id"]): x for x in lote}
-        s = bs._get("/estoques/saldos", params=[("idsProdutos[]", str(x["id"])) for x in lote])
-        for row in (s.json() or {}).get("data") or []:
-            pr = row.get("produto") or {}
-            dd = {str(x.get("id")): float(x.get("saldoFisico") or 0) for x in row.get("depositos") or []}
-            neg = {deps[k]: v for k, v in dd.items() if k in full and v < 0}
-            if neg:
-                px = por_id.get(str(pr.get("id")), {})
-                ruins.append({"sku": pr.get("codigo") or px.get("codigo"), "nome": px.get("nome", ""), "local": dd.get(local, 0),
-                              "full_negativo": sum(neg.values()), "detalhe": neg})
-        time.sleep(0.34)
+    for x in cat:
+        dd = x.get("saldos") or {}
+        neg = {deps[k]: v for k, v in dd.items() if k in full and v < 0}
+        if neg:
+            ruins.append({"sku": x["sku"], "nome": x.get("nome", ""), "local": dd.get(local, 0), "full_negativo": sum(neg.values()), "detalhe": neg})
     ruins.sort(key=lambda x: x["full_negativo"])
     out = {"em": _agora(), "produtos": len(prods), "n": len(ruins), "soma": sum(x["full_negativo"] for x in ruins), "itens": ruins}
     with db_session() as c:
@@ -630,6 +671,16 @@ def registrar(bp):
             return jsonify({"error": "Só admin ou supervisor."}), 403
         try:
             return jsonify(varrer_full_negativo(forcar=request.args.get("forcar") == "1"))
+        except Exception as e:
+            return jsonify({"error": f"{type(e).__name__}: {e}"[:300]}), 500
+
+    @bp.get("/inventario/laudos/sem-posicao")
+    @login_required
+    def laudos_sem_posicao():
+        if not _gestor():
+            return jsonify({"error": "Só admin ou supervisor."}), 403
+        try:
+            return jsonify(varrer_sem_posicao(forcar=request.args.get("forcar") == "1"))
         except Exception as e:
             return jsonify({"error": f"{type(e).__name__}: {e}"[:300]}), 500
 
