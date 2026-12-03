@@ -1937,34 +1937,51 @@ def registrar(bp):
                           (eu, sku, kk, _nome_sku(c, sku, kk), q, agora))
         return jsonify({"ok": True})
 
+    def _scan_totais(c, gestor):
+        """Hoje, por SKU: soma de todas as contagens parciais (Biel 03/12: produto espalhado -> bipa de novo e SOMA)."""
+        rows = c.execute("SELECT sku_key, MAX(sku) AS sku, MAX(nome) AS nome, SUM(qtd) AS total, COUNT(*) AS n, MAX(em) AS em "
+                         "FROM inv_scan WHERE dia=? GROUP BY sku_key ORDER BY MAX(em) DESC", (_hoje(),)).fetchall()
+        out = []
+        for r in rows:
+            d = {"sku_key": r["sku_key"], "sku": r["sku"], "nome": r["nome"], "total": float(r["total"] or 0), "contagens": int(r["n"]), "em": int(r["em"] or 0)}
+            if gestor:
+                u = c.execute("SELECT bling, separados, bate, div_id, msg FROM inv_scan WHERE dia=? AND sku_key=? ORDER BY id DESC LIMIT 1", (_hoje(), r["sku_key"])).fetchone()
+                if u:
+                    d.update({"bling": u["bling"], "separados": u["separados"], "bate": bool(u["bate"]), "div_id": u["div_id"], "msg": u["msg"]})
+            out.append(d)
+        return out
+
     @bp.get("/inventario/scanner")
     @login_required
     def inventario_scanner_ver():
-        """Contagens por scanner de hoje (as minhas primeiro). Operador não vê o número do Bling."""
+        """Contagens por scanner de hoje. OPERADOR só vê o que ele contou (sem Bling, sem bateu/não bateu, sem divergência) —
+        Biel 03/12: "os rapazes não têm que saber a unidade que tem no Bling, só contar". Gestor vê tudo."""
         _tabelas()
+        gestor = _gestor()
         with db_session() as c:
             _tab_scan(c)
             rows = [dict(r) for r in c.execute("SELECT * FROM inv_scan WHERE dia=? ORDER BY id DESC LIMIT 300", (_hoje(),)).fetchall()]
-            for r in rows:
-                r["recontar"] = bool(not r.get("bate") and r.get("div_id") is None and (r.get("rodada") or 1) == 1)
-            hoje = c.execute("SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN bate=1 THEN 1 ELSE 0 END),0) AS ok FROM inv_scan WHERE dia=?", (_hoje(),)).fetchone()
+            hoje = c.execute("SELECT COUNT(*) AS n, COUNT(DISTINCT sku_key) AS skus FROM inv_scan WHERE dia=?", (_hoje(),)).fetchone()
             agora = int(time.time())
             and_ = [dict(r) for r in c.execute("SELECT * FROM inv_scan_andamento WHERE em >= ? ORDER BY em DESC", (agora - 1800,)).fetchall()]
-            divs = [dict(r) for r in c.execute("SELECT id, sku, sku_key, nome, contado, contado1, bling, separados, contado_por, criado_em, decidido_por "
-                                                "FROM inv_divergencia WHERE status='aberta' ORDER BY criado_em DESC LIMIT 300").fetchall()]
+            totais = _scan_totais(c, gestor)
+            divs = []
+            if gestor:
+                divs = [dict(r) for r in c.execute("SELECT id, sku, sku_key, nome, contado, contado1, bling, separados, contado_por, criado_em, decidido_por "
+                                                    "FROM inv_divergencia WHERE status='aberta' ORDER BY criado_em DESC LIMIT 300").fetchall()]
             sem_etq = [dict(r) for r in c.execute("SELECT id, sku, nome, qtd, bate, div_id, por, em FROM inv_scan WHERE sem_etq=1 AND etiquetado_em IS NULL "
                                                     "ORDER BY id DESC LIMIT 200").fetchall()]
-        gestor = _gestor()
-        for r in rows:
-            if not gestor:
-                for k in ("bling", "separados", "msg"):
+        if not gestor:
+            for r in rows + sem_etq:
+                for k in ("bling", "separados", "msg", "bate", "div_id", "rodada"):
                     r.pop(k, None)
-        for r in divs:
-            if not gestor:
-                for k in ("bling", "separados"):
-                    r.pop(k, None)
-        return jsonify({"itens": rows, "hoje": {"n": int(hoje["n"] or 0), "ok": int(hoje["ok"] or 0)}, "andamento": and_, "divergentes": divs,
-                        "sem_etiqueta": sem_etq, "gestor": gestor, "eu": _quem(), "agora": agora})
+        resp = {"itens": rows, "hoje": {"n": int(hoje["n"] or 0), "skus": int(hoje["skus"] or 0)}, "andamento": and_, "totais": totais,
+                "sem_etiqueta": sem_etq, "gestor": gestor, "eu": _quem(), "agora": agora}
+        if gestor:
+            resp["divergentes"] = divs
+            resp["hoje"]["ok"] = sum(1 for t in totais if t.get("bate"))
+            resp["hoje"]["nao"] = sum(1 for t in totais if t.get("bate") is False)
+        return jsonify(resp)
 
     @bp.post("/inventario/scanner/<int:sid>/etiquetado")
     @login_required
@@ -1979,7 +1996,9 @@ def registrar(bp):
     @bp.post("/inventario/scanner")
     @login_required
     def inventario_scanner_contar():
-        """{sku, qtd, porta_palet?, posicao?} -> confere com o Bling agora. -> {bate, item}."""
+        """{sku, qtd, porta_palet?, posicao?, sem_etiqueta?} -> grava a contagem PARCIAL e soma com o que já foi contado hoje
+        desse SKU (produto espalhado em vários cantos: bipa de novo, soma). O total é conferido com o Bling por fora: divergência
+        abre/atualiza sozinha quando o total não bate e fecha sozinha quando passa a bater. Operador recebe só "salvo"."""
         _tabelas()
         d = request.get_json(silent=True) or {}
         sku = str(d.get("sku") or "").strip()
@@ -1998,9 +2017,10 @@ def registrar(bp):
                 pp, p = int(d["porta_palet"]), int(d["posicao"])
         except (TypeError, ValueError):
             pp = p = None
-        sem_etq = 1 if d.get("sem_etiqueta") else 0      # Biel 03/12: produto sem etiqueta -> contado na mão, vai pra lista de etiquetar
+        sem_etq = 1 if d.get("sem_etiqueta") else 0
         eu, agora = _quem(), int(time.time())
-        # Biel 03/12: kit (composição) não se conta — só o produto base ("código pai"). O estoque do kit é derivado.
+        gestor = _gestor()
+        # kit (composição) não se conta — só o produto base
         eh_kit, comps = _kit_bling(sku)
         if eh_kit:
             with db_session() as c:
@@ -2014,33 +2034,27 @@ def registrar(bp):
             c.execute("DELETE FROM inv_scan_andamento WHERE por=?", (eu,))
             nome = _nome_sku(c, sku, kk)
             sep = _separados(c, sku) if erro is None else 0
-            bate = erro is None and (abs(q - saldo) < 1e-6 or (sep > 0 and abs(q + sep - saldo) < 1e-6))
+            antes = c.execute("SELECT COALESCE(SUM(qtd),0) AS t, COUNT(*) AS n FROM inv_scan WHERE dia=? AND sku_key=?", (_hoje(), kk)).fetchone()
+            total = float(antes["t"] or 0) + q
+            n_antes = int(antes["n"] or 0)
+            bate = erro is None and (abs(total - saldo) < 1e-6 or (sep > 0 and abs(total + sep - saldo) < 1e-6))
+            aberta = c.execute("SELECT id, contado FROM inv_divergencia WHERE sku_key=? AND status='aberta' ORDER BY id DESC LIMIT 1", (kk,)).fetchone()
             did = None
-            # não bateu: a 1ª vez pede pra contar DE NOVO (Biel 03/12: "aí temos certeza"); só a 2ª vira divergência
-            primeira = None
             if not bate:
-                primeira = c.execute("SELECT id, qtd FROM inv_scan WHERE dia=? AND sku_key=? AND bate=0 AND COALESCE(rodada,1)=1 AND em>=? "
-                                     "AND div_id IS NULL ORDER BY id DESC LIMIT 1", (_hoje(), kk, agora - 4 * 3600)).fetchone()
-                if not primeira:
-                    sid = _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, separados, bate, div_id, msg, porta_palet, posicao, por, em, rodada, sem_etq) "
-                                  "VALUES (?,?,?,?,?,?,?,0,NULL,?,?,?,?,?,1,?)", (_hoje(), sku, kk, nome, q, saldo, sep, erro, pp, p, eu, agora, sem_etq))
-                    item = {"id": sid, "sku": sku, "nome": nome, "qtd": q, "bate": False, "recontar": True, "por": eu, "em": agora}
-                    if _gestor():
-                        item.update({"bling": saldo, "separados": sep, "msg": erro})
-                    return jsonify({"ok": True, "bate": False, "recontar": True, "item": item})
-            if not bate:
-                aberta = c.execute("SELECT id FROM inv_divergencia WHERE sku_key=? AND status='aberta' ORDER BY id DESC LIMIT 1", (kk,)).fetchone()
                 locais = json.dumps([[pp or 0, p or 0, q]])
                 if aberta:
                     did = int(aberta["id"])
                     c.execute("UPDATE inv_divergencia SET contado1=contado, contado=?, bling=?, separados=?, locais=?, contado_por=?, bling_msg=? WHERE id=?",
-                              (q, saldo, sep, locais, eu, erro, did))
+                              (total, saldo, sep, locais, eu, erro, did))
                 else:
-                    did = _ins(c, "INSERT INTO inv_divergencia (tarefa_id, mes, sku, sku_key, nome, locais, contado, contado1, bling, separados, status, "
-                                  "criado_em, contado_por, bling_msg) VALUES (0,?,?,?,?,?,?,?,?,?,'aberta',?,?,?)",
-                               (_mes(), sku, kk, nome, locais, q, float(primeira["qtd"]) if primeira else None, saldo, sep, agora, eu, erro))
-                if primeira:
-                    c.execute("UPDATE inv_scan SET div_id=? WHERE id=?", (did, int(primeira["id"])))
+                    did = _ins(c, "INSERT INTO inv_divergencia (tarefa_id, mes, sku, sku_key, nome, locais, contado, bling, separados, status, "
+                                  "criado_em, contado_por, bling_msg) VALUES (0,?,?,?,?,?,?,?,?,'aberta',?,?,?)",
+                               (_mes(), sku, kk, nome, locais, total, saldo, sep, agora, eu, erro))
+            elif aberta:
+                # passou a bater depois de contar o resto que estava em outro canto: fecha sozinha
+                c.execute("UPDATE inv_divergencia SET status='resolvida', valor=?, decidido_por='SCANNER', decidido_em=?, bling_msg=? WHERE id=?",
+                          (total, agora, f"Bateu com o Bling depois de somar {n_antes + 1} contagens (total {total:g}).", int(aberta["id"])))
+            c.execute("UPDATE inv_scan SET bate=?, div_id=? WHERE dia=? AND sku_key=?", (1 if bate else 0, did, _hoje(), kk))
             if pp is not None and q > 0:              # bipou a placa: o mapa aprende onde o produto está
                 try:
                     if not c.execute("SELECT 1 FROM mapa_localizacao WHERE sku_key=? AND porta_palet=? AND posicao=?", (kk, pp, p)).fetchone():
@@ -2049,21 +2063,22 @@ def registrar(bp):
                 except Exception:
                     pass
             sid = _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, separados, bate, div_id, msg, porta_palet, posicao, por, em, rodada, sem_etq) "
-                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (_hoje(), sku, kk, nome, q, saldo, sep, 1 if bate else 0, did, erro, pp, p, eu, agora, 2 if primeira else 1, sem_etq))
-            # se tem inventário geral por lista aberto, marca lá também (some da lista)
+                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (_hoje(), sku, kk, nome, q, saldo, sep, 1 if bate else 0, did, erro, pp, p, eu, agora, n_antes + 1, sem_etq))
+            # inventário geral por lista aberto: marca lá também (some da lista)
             try:
                 g = _geral_aberto(c)
                 if g and g["status"] == "procurando" and _gsku(c, int(g["id"]), kk):
                     c.execute("INSERT INTO inv_geral_extra (geral_id, sku_key, sku, nome, qtd, porta_palet, posicao, por, em) VALUES (?,?,?,?,?,?,?,?,?)",
                               (int(g["id"]), kk, sku, nome, q, pp, p, eu, agora))
-                    _gsku_gravar(c, int(g["id"]), kk, status="ok" if bate else "divergente", contado=q, bling=saldo, separados=sep,
+                    _gsku_gravar(c, int(g["id"]), kk, status="ok" if bate else "divergente", contado=total, bling=saldo, separados=sep,
                                  div_id=did, por=eu, trava_por=None, trava_em=None, msg=erro)
             except Exception:
                 pass
-        item = {"id": sid, "sku": sku, "nome": nome, "qtd": q, "bate": bate, "div_id": did, "por": eu, "em": agora}
-        if _gestor():
-            item.update({"bling": saldo, "separados": sep, "msg": erro})
-        return jsonify({"ok": True, "bate": bate, "item": item})
+        item = {"id": sid, "sku": sku, "nome": nome, "qtd": q, "total": total, "contagens": n_antes + 1, "por": eu, "em": agora}
+        if gestor:
+            item.update({"bate": bate, "bling": saldo, "separados": sep, "msg": erro, "div_id": did})
+            return jsonify({"ok": True, "bate": bate, "item": item})
+        return jsonify({"ok": True, "salvo": True, "item": item})
 
     @bp.post("/inventario/geral/<int:gid>/devolver")
     @login_required
