@@ -1865,6 +1865,7 @@ def registrar(bp):
             bling DOUBLE PRECISION, separados DOUBLE PRECISION, bate INTEGER, div_id BIGINT, msg TEXT, porta_palet INTEGER, posicao INTEGER,
             por TEXT, em BIGINT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS inv_scan_andamento (por TEXT PRIMARY KEY, sku TEXT, sku_key TEXT, nome TEXT, qtd DOUBLE PRECISION, em BIGINT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS inv_codigo (codigo TEXT PRIMARY KEY, sku TEXT, nome TEXT, por TEXT, em BIGINT)""")
         # coluna rodada (1ª contagem / recontagem) — sem ALTER às cegas: no Postgres um ALTER que falha aborta a transação
         if PG:
             tem = c.execute("SELECT 1 FROM information_schema.columns WHERE table_name='inv_scan' AND column_name='rodada'").fetchone()
@@ -1905,6 +1906,87 @@ def registrar(bp):
             return True, comps
         except Exception:
             return False, []
+
+    NAO_ACHOU = "Produto não encontrado"
+
+    def _resolver_codigo(c, codigo):
+        """Código bipado -> (sku, nome) do produto, ou (None, motivo). Biel 03/12: a câmera às vezes lê código de barras
+        errado (vira um "produto" fantasma com 1 unidade) e o código de fábrica (EAN) nem sempre é o SKU.
+        Ordem: código ligado pelo gestor (inv_codigo) -> SKU no WMS -> SKU no Bling."""
+        cod = str(codigo or "").strip()
+        if not cod:
+            return None, "Código vazio."
+        r = c.execute("SELECT sku, nome FROM inv_codigo WHERE codigo=?", (cod.lower(),)).fetchone()
+        if r:
+            return r["sku"], r["nome"]
+        for sql in ("SELECT sku, nome FROM produtos WHERE UPPER(sku)=UPPER(?)",):
+            try:
+                r = c.execute(sql, (cod,)).fetchone()
+                if r:
+                    return r["sku"], r["nome"]
+            except Exception:
+                pass
+        kz = cod.lower().lstrip("0") or cod.lower()
+        try:
+            r = c.execute("SELECT sku_key, nome FROM mapa_produto_cache WHERE LTRIM(sku_key,'0')=? AND achou=1", (kz,)).fetchone()
+            if r:
+                return r["sku_key"], r["nome"]
+        except Exception:
+            pass
+        try:
+            NA, bs = _bling()
+            r = NA._bling_req(bs._get, "/produtos", params={"codigo": cod, "limite": 5})
+            if r.status_code == 200:
+                for p in (r.json() or {}).get("data") or []:
+                    pc = str(p.get("codigo") or "")
+                    if pc.lower() == cod.lower() or (pc.lower().lstrip("0") or pc.lower()) == kz:
+                        return pc, p.get("nome")
+                return None, f"{cod}: não é de nenhum produto."
+            return cod, None                     # Bling fora do ar: não trava a contagem
+        except Exception:
+            return cod, None
+
+    @bp.get("/inventario/scanner/produto")
+    @login_required
+    def inventario_scanner_produto():
+        """Confere o código no primeiro bip (antes de contar): -> {sku, nome} ou 404."""
+        _tabelas()
+        cod = str(request.args.get("codigo") or "").strip()
+        with db_session() as c:
+            _tab_scan(c)
+            sku, nome = _resolver_codigo(c, cod)
+        if not sku:
+            ean = cod.isdigit() and 8 <= len(cod) <= 14
+            return jsonify({"error": (f"O código {cod} não é de nenhum produto. Bipa a ETIQUETA do WMS (ou use Sem etiqueta)."
+                                      if ean else f"O código {cod} não é de nenhum produto."), "ean": ean, "codigo": cod}), 404
+        return jsonify({"ok": True, "sku": sku, "nome": nome, "codigo": cod})
+
+    @bp.post("/inventario/scanner/ligar")
+    @login_required
+    def inventario_scanner_ligar():
+        """Gestor: liga um código de barras de fábrica (EAN) a um produto. Daí em diante bipar esse código conta o produto."""
+        if not _gestor():
+            return jsonify({"error": "Só admin ou supervisor."}), 403
+        _tabelas()
+        d = request.get_json(silent=True) or {}
+        cod, sku = str(d.get("codigo") or "").strip(), str(d.get("sku") or "").strip()
+        if not cod or not sku:
+            return jsonify({"error": "Falta o código ou o produto."}), 400
+        with db_session() as c:
+            _tab_scan(c)
+            nome = _nome_sku(c, sku, _key(sku))
+            c.execute("DELETE FROM inv_codigo WHERE codigo=?", (cod.lower(),))
+            c.execute("INSERT INTO inv_codigo (codigo, sku, nome, por, em) VALUES (?,?,?,?,?)", (cod.lower(), sku, nome, _quem(), int(time.time())))
+        return jsonify({"ok": True, "sku": sku, "nome": nome, "codigo": cod})
+
+    def _scan_limpar_fantasmas(c):
+        """Contagens de hoje de código que não é produto (leitura errada da câmera): apaga e encerra a divergência."""
+        agora = int(time.time())
+        for r in c.execute("SELECT DISTINCT sku_key FROM inv_scan WHERE dia=? AND msg LIKE ?", (_hoje(), NAO_ACHOU + "%")).fetchall():
+            c.execute("UPDATE inv_divergencia SET status='mantida', decidido_por='SCANNER', decidido_em=?, bling_msg=? "
+                      "WHERE sku_key=? AND status='aberta' AND bling_msg LIKE ?",
+                      (agora, "Código lido não é de nenhum produto (leitura errada da câmera): descartado.", r["sku_key"], NAO_ACHOU + "%"))
+        c.execute("DELETE FROM inv_scan WHERE dia=? AND msg LIKE ?", (_hoje(), NAO_ACHOU + "%"))
 
     def _nome_sku(c, sku, kk):
         for sql, arg in (("SELECT nome FROM produtos WHERE UPPER(sku)=UPPER(?)", sku), ("SELECT nome FROM mapa_localizacao WHERE sku_key=?", kk)):
@@ -1979,6 +2061,10 @@ def registrar(bp):
         if agora - _recon["em"] < 60:
             return
         _recon["em"] = agora
+        try:
+            _scan_limpar_fantasmas(c)
+        except Exception:
+            pass
         for g in c.execute("SELECT LTRIM(sku_key,'0') AS kz, MAX(sku_key) AS kk FROM inv_scan WHERE dia=? GROUP BY LTRIM(sku_key,'0')", (_hoje(),)).fetchall():
             u = c.execute("SELECT sku, nome, bling, separados, msg, por, em FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? ORDER BY id DESC LIMIT 1",
                           (_hoje(), g["kz"])).fetchone()
@@ -2075,6 +2161,12 @@ def registrar(bp):
         sem_etq = 1 if d.get("sem_etiqueta") else 0
         eu, agora = _quem(), int(time.time())
         gestor = _gestor()
+        with db_session() as c:
+            _tab_scan(c)
+            sku_ok, _nm = _resolver_codigo(c, sku)
+        if not sku_ok:
+            return jsonify({"error": f"O código {sku} não é de nenhum produto: não contei. Bipa a etiqueta do WMS.", "fantasma": True}), 404
+        sku, kk = sku_ok, _key(sku_ok)
         # kit (composição) não se conta — só o produto base
         eh_kit, comps = _kit_bling(sku)
         if eh_kit:
@@ -2084,6 +2176,8 @@ def registrar(bp):
             return jsonify({"error": f"{sku} é um KIT no Bling: não se conta kit, conte o produto base" + (f" ({', '.join(comps)})" if comps else "") + ".",
                             "kit": True, "componentes": comps}), 409
         saldo, _pid, erro = _saldo_bling(sku)
+        if erro and erro.startswith(NAO_ACHOU):
+            return jsonify({"error": f"O código {sku} não é de nenhum produto no Bling: não contei.", "fantasma": True}), 404
         with db_session() as c:
             _tab_scan(c)
             c.execute("DELETE FROM inv_scan_andamento WHERE por=?", (eu,))
