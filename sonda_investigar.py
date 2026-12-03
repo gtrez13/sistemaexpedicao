@@ -98,7 +98,7 @@ try:
         est = prod.get("estrutura") or {}
         comps = est.get("componentes") or []
         p("kit/estrutura:", f"{len(comps)} componente(s)" if comps else "não", curto(comps, 400) if comps else "")
-        p("controle de lote:", curto((prod.get("estoque") or {}), 300))
+        p("estoque (cadastro):", curto((prod.get("estoque") or {}), 300))
     else:
         p("produto NÃO encontrado no Bling pelo código", SKU, "— confira o SKU (use --lista para ver as divergências).")
         sys.exit(1)
@@ -188,13 +188,30 @@ try:
     for inv in sorted(invs):
         st = ml._request("GET", f"/inventories/{inv}/stock/fulfillment")
         p(f"  Full {inv}: estoque agora {curto(st.json() if st is not None and st.status_code == 200 else getattr(st, 'status_code', '?'), 300)}")
-        op = ml._request("GET", "/stock/fulfillment/operations/search", params={
-            "seller_id": uid, "inventory_id": inv, "date_from": INI.strftime("%Y-%m-%d"),
-            "date_to": datetime.now(BRT).strftime("%Y-%m-%d"), "limit": 100})
-        if op is None or op.status_code != 200:
-            p(f"    operações do Full: HTTP {getattr(op, 'status_code', '?')} {getattr(op, 'text', '')[:200]}")
-            continue
-        res = (op.json() or {}).get("results") or []
+        res, t0, erro_op = [], INI, None
+        while t0 < datetime.now(BRT):           # o ML aceita no máximo 60 dias por consulta
+            t1 = min(t0 + timedelta(days=59), datetime.now(BRT))
+            off = 0
+            while True:
+                op = ml._request("GET", "/stock/fulfillment/operations/search", params={
+                    "seller_id": uid, "inventory_id": inv, "date_from": t0.strftime("%Y-%m-%d"),
+                    "date_to": t1.strftime("%Y-%m-%d"), "limit": 100, "offset": off})
+                if op is None or op.status_code != 200:
+                    erro_op = f"HTTP {getattr(op, 'status_code', '?')} {getattr(op, 'text', '')[:200]}"
+                    break
+                dj = op.json() or {}
+                lote = dj.get("results") or []
+                res += lote
+                off += len(lote)
+                tot = int((dj.get("paging") or {}).get("total") or 0)
+                if not lote or off >= tot:
+                    break
+                time.sleep(0.1)
+            t0 = t1 + timedelta(days=1)
+            time.sleep(0.1)
+        if erro_op:
+            p(f"    operações do Full: {erro_op}")
+        json.dump(res, open(os.path.join(PASTA, f"ml_full_operacoes_{inv}.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         tipos = {}
         for x in res:
             t = x.get("type")
@@ -202,8 +219,10 @@ try:
                 if isinstance((x.get("detail") or {}).get("available_quantity"), list) else (x.get("detail") or {}).get("available_quantity")
             tipos.setdefault(t, []).append(q)
         p(f"    operações do Full ({len(res)}): " + ", ".join(f"{t}: {len(v)}x" for t, v in tipos.items()))
-        for x in res[:6]:
-            p(f"      {curto(x, 300)}")
+        for x in res[:4]:
+            p(f"      {curto(x, 400)}")
+        for x in [r for r in res if "INBOUND" in str(r.get("type", "")).upper()][:6]:
+            p(f"      ENTRADA NO FULL: {curto(x, 400)}")
 except Exception as e:
     p("erro ML:", e)
 
@@ -279,8 +298,60 @@ if TELA and pid:
             txt = page.inner_text("body")
             open(os.path.join(PASTA, "2_aba_estoque.txt"), "w", encoding="utf-8").write(txt)
             p(f"aba Estoque {'clicada' if achou else 'NÃO achada'}; texto da tela salvo ({len(txt)} caracteres)")
-            for linha in [l for l in txt.splitlines() if re.search(r"\d{2}/\d{2}/\d{4}", l)][:20]:
-                p("   ", linha[:200])
+            i0 = txt.find("Estoque")
+            p("   --- texto da aba (trecho) ---")
+            for linha in [l.strip() for l in txt[max(0, i0 - 200):i0 + 1800].splitlines() if l.strip()][:45]:
+                p("   |", linha[:160])
+            # entra mais fundo: links/botões de lançamentos / movimentações / histórico
+            n1 = len(chamadas)
+            clicados = []
+            for rx in (r"lan[çc]amentos", r"movimenta", r"hist[óo]rico", r"ver estoque", r"extrato"):
+                try:
+                    loc = page.get_by_text(re.compile(rx, re.I))
+                    for i in range(min(loc.count(), 4)):
+                        el = loc.nth(i)
+                        if el.is_visible():
+                            t = (el.inner_text() or "")[:60]
+                            el.click(timeout=4000)
+                            clicados.append(t)
+                            page.wait_for_timeout(4000)
+                            break
+                except Exception:
+                    pass
+            p(f"   cliquei em: {clicados or 'nada (não achei lançamentos/movimentações/histórico)'}")
+            page.screenshot(path=os.path.join(PASTA, "2b_depois_cliques.png"), full_page=True)
+            open(os.path.join(PASTA, "2b_depois_cliques.txt"), "w", encoding="utf-8").write(page.inner_text("body"))
+            for ch in chamadas[n1:][:20]:
+                p(f"   chamada depois dos cliques: {ch['metodo']} {ch['status']} {ch['url'][:170]}")
+            # rotas internas (mesma sessão da tela)
+            lotes = []
+            for ch in chamadas:
+                lotes += re.findall(r"idsLotes%5B%5D=(\d+)", ch["url"])
+            lotes = sorted(set(lotes))
+            q_lotes = "&".join(f"idsLotes%5B%5D={x}" for x in lotes)
+            hoje = datetime.now(BRT).strftime("%Y-%m-%d")
+            ini_s = INI.strftime("%Y-%m-%d")
+            cands = [f"/Api/v3/produtos/lotes/lancamentos?{q_lotes}" if lotes else None,
+                     f"/Api/v3/produtos/lotes/lancamentos?{q_lotes}&pagina=1&limite=100" if lotes else None,
+                     f"/Api/v3/estoques/lancamentos?idProduto={pid}",
+                     f"/Api/v3/estoques/lancamentos?idsProdutos%5B%5D={pid}&dataInicial={ini_s}&dataFinal={hoje}",
+                     f"/Api/v3/estoques/movimentacoes?idProduto={pid}",
+                     f"/Api/v3/produtos/{pid}/estoques/lancamentos",
+                     f"/Api/v3/produtos/{pid}/lancamentos",
+                     f"/Api/v3/produtos/estoques/lancamentos?idProduto={pid}",
+                     f"/Api/v3/estoques/{pid}/lancamentos",
+                     f"/Api/v3/produtos/{pid}/estoque"]
+            p("   --- rotas internas do Bling (sessão da tela) ---")
+            for cu in [x for x in cands if x]:
+                try:
+                    rr = page.request.get("https://www.bling.com.br" + cu, timeout=30000)
+                    corpo = rr.text()
+                    p(f"   GET {cu[:120]} -> {rr.status} {corpo[:260]!r}")
+                    if rr.status == 200:
+                        nome = re.sub(r"[^A-Za-z0-9]+", "_", cu)[:80]
+                        open(os.path.join(PASTA, f"4_{nome}.json"), "w", encoding="utf-8").write(corpo)
+                except Exception as e:
+                    p(f"   GET {cu[:120]} -> erro {str(e)[:120]}")
             json.dump(chamadas, open(os.path.join(PASTA, "3_chamadas.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
             p(f"{len(chamadas)} chamadas internas da tela ({len(chamadas) - n0} depois de abrir a aba Estoque):")
             for ch in chamadas[n0:][:25]:
