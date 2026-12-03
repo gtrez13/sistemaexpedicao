@@ -2127,6 +2127,22 @@ def registrar(bp):
             _scan_limpar_fantasmas(c)
         except Exception:
             pass
+        # inventário geral aberto: produto que já foi bipado hoje não pode continuar como "falta contar" (Biel 03/12: "37% é pouco")
+        try:
+            ga = _geral_aberto(c)
+            if ga and ga["status"] == "procurando":
+                for r in c.execute("SELECT gs.sku_key AS gk, s.kz, s.total FROM inv_geral_sku gs JOIN (SELECT LTRIM(sku_key,'0') AS kz, SUM(qtd) AS total "
+                                   "FROM inv_scan WHERE dia=? AND (msg IS NULL OR msg NOT LIKE ?) GROUP BY LTRIM(sku_key,'0')) s "
+                                   "ON LTRIM(gs.sku_key,'0') = s.kz WHERE gs.geral_id=? AND gs.status IN ('nao_contado','contar_de_novo')",
+                                   (_hoje(), NAO_ACHOU + "%", int(ga["id"]))).fetchall():
+                    u = c.execute("SELECT bling, separados, bate, div_id, msg, por FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? "
+                                  "AND (bling IS NOT NULL OR msg IS NOT NULL) ORDER BY id DESC LIMIT 1", (_hoje(), r["kz"])).fetchone()
+                    if not u:
+                        continue                    # ainda conferindo: marca na próxima volta
+                    _gsku_gravar(c, int(ga["id"]), r["gk"], status="ok" if u["bate"] else "divergente", contado=float(r["total"] or 0),
+                                 bling=u["bling"], separados=u["separados"], div_id=u["div_id"], por=u["por"], trava_por=None, trava_em=None, msg=u["msg"])
+        except Exception as e:
+            _LOG.warning("[inv-geral-sync] %s", e)
         for g in c.execute("SELECT LTRIM(sku_key,'0') AS kz, MAX(sku_key) AS kk FROM inv_scan WHERE dia=? AND bling IS NULL AND msg IS NULL "
                            "AND em < ? GROUP BY LTRIM(sku_key,'0')", (_hoje(), agora - 45)).fetchall():
             _conf_enfileirar(g["kk"])               # ficou sem conferir (servidor reiniciou no meio): confere agora
