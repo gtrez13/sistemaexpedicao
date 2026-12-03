@@ -9,6 +9,7 @@ Para UM SKU junta tudo o que o robô vai cruzar e mostra o que cada fonte devolv
   5) --tela: o robô abre o produto no Bling, aba Estoque, tira foto, salva o texto e as chamadas internas que a
      tela faz para carregar os lançamentos (é daí que vem o histórico que a API pública não dá)
 
+    venv/bin/python -u sonda_investigar.py --lista            (divergências abertas do inventário, para escolher o SKU)
     venv/bin/python -u sonda_investigar.py SKU [--dias 180] [--tela]
 Saída também em downloads/investigar/<SKU>_<data>/ (fotos, texto da tela, chamadas)."""
 import json
@@ -29,6 +30,26 @@ sys.path.insert(0, BASE)
 BRT = timezone(timedelta(hours=-3))
 
 a = sys.argv[1:]
+
+
+def _db():
+    try:
+        from db import db_session
+    except ImportError:
+        from db.database import db_session
+    return db_session()
+
+
+if a and a[0] == "--lista":
+    with _db() as c:
+        rows = c.execute("SELECT sku, nome, contado, bling, separados, status, criado_em FROM inv_divergencia "
+                         "WHERE status IN ('aberta','recontar') ORDER BY criado_em DESC LIMIT 60").fetchall()
+    print(f"{len(rows)} divergência(s) aberta(s):")
+    for r in rows:
+        r = dict(r)
+        dif = (float(r.get("contado") or 0) + float(r.get("separados") or 0)) - float(r.get("bling") or 0)
+        print(f"  {str(r['sku']):18} contado={r.get('contado')} bling={r.get('bling')} dif={dif:+g}  {str(r.get('nome'))[:50]}")
+    sys.exit(0)
 if not a or a[0].startswith("-"):
     print(__doc__); sys.exit(2)
 SKU = a[0].strip()
@@ -79,7 +100,8 @@ try:
         p("kit/estrutura:", f"{len(comps)} componente(s)" if comps else "não", curto(comps, 400) if comps else "")
         p("controle de lote:", curto((prod.get("estoque") or {}), 300))
     else:
-        p("produto NÃO encontrado no Bling pelo código", SKU)
+        p("produto NÃO encontrado no Bling pelo código", SKU, "— confira o SKU (use --lista para ver as divergências).")
+        sys.exit(1)
 except Exception as e:
     p("erro lendo produto:", e)
 
@@ -119,31 +141,8 @@ if pid:
             p(f"  GET {path} -> erro {str(e)[:160]}")
         time.sleep(0.4)
 
-# ─────────────────────────── 2) Bling: pedidos de venda com o SKU ───────────────────────────
-sec("2. BLING — pedidos de venda com o SKU (período)")
-pvs = []
-try:
-    pag = 1
-    while pag <= 20:
-        d = bs._get_json("/pedidos/vendas", params={"pagina": pag, "limite": 100, "criterio": SKU,
-                                                    "dataInicial": INI.strftime("%Y-%m-%d")}) or {}
-        itens = d.get("data") or []
-        pvs += itens
-        if len(itens) < 100:
-            break
-        pag += 1
-        time.sleep(0.35)
-    p(f"{len(pvs)} pedido(s) na busca por '{SKU}' (criterio da API; pode trazer parecidos)")
-    for x in pvs[:15]:
-        p(f"  PV {x.get('numero')} {x.get('data')} loja={x.get('numeroLoja')} situação={curto(x.get('situacao'), 80)} total={x.get('total')}")
-    if pvs:
-        det = (bs._get_json(f"/pedidos/vendas/{pvs[0]['id']}") or {}).get("data") or {}
-        p("  campos do detalhe de 1 PV (para achar 'estoque lançado'):", sorted(det.keys()))
-        for k in det:
-            if re.search(r"estoq|lanc|deposit|movim", k, re.I):
-                p(f"    {k} = {curto(det[k], 200)}")
-except Exception as e:
-    p("erro pedidos:", e)
+# 2) pedidos de venda do Bling por "criterio" NÃO filtra por SKU (03/12: trouxe 2000 pedidos quaisquer) e o detalhe não
+#    diz se o estoque foi lançado — o robô usa ML + expedição do WMS + o histórico da tela do Bling.
 
 # ─────────────────────────── 3) Mercado Livre ───────────────────────────
 sec("3. MERCADO LIVRE — anúncios, vendas, Full")
@@ -210,35 +209,25 @@ except Exception as e:
 
 # ─────────────────────────── 4) WMS: tudo que cita o SKU ───────────────────────────
 sec("4. WMS — tabelas que citam o SKU")
+pares = []
 try:
-    try:
-        from db import db_session
-    except ImportError:
-        from db.database import db_session
-    with db_session() as c:
-        try:
-            cols = c.execute("SELECT table_name, column_name FROM information_schema.columns "
-                             "WHERE table_schema='public' AND (column_name ILIKE '%sku%' OR column_name IN ('codigo','codigo_produto'))").fetchall()
-            pares = [(r["table_name"], r["column_name"]) for r in cols]
-        except Exception:
-            pares = []
-            for t in [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]:
-                for col in c.execute(f"PRAGMA table_info({t})").fetchall():
-                    if "sku" in col[1].lower():
-                        pares.append((t, col[1]))
-        for t, col in sorted(pares):
-            try:
-                n = c.execute(f"SELECT COUNT(*) AS n FROM {t} WHERE UPPER(CAST({col} AS TEXT)) = UPPER(?) OR CAST({col} AS TEXT) LIKE ?",
-                              (SKU, f"%{SKU}%")).fetchone()
-                n = n["n"] if hasattr(n, "keys") else n[0]
-                if n:
-                    ex = c.execute(f"SELECT * FROM {t} WHERE UPPER(CAST({col} AS TEXT)) = UPPER(?) OR CAST({col} AS TEXT) LIKE ? LIMIT 2",
-                                   (SKU, f"%{SKU}%")).fetchall()
-                    p(f"  {t}.{col}: {n} linha(s) | ex.: {curto([dict(e) for e in ex], 350)}")
-            except Exception as e:
-                p(f"  {t}.{col}: erro {str(e)[:100]}")
+    with _db() as c:
+        cols = c.execute("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema='public' "
+                         "AND (LOWER(column_name) LIKE ? OR column_name IN ('codigo','codigo_produto'))", ("%sku%",)).fetchall()
+        pares = sorted({(r["table_name"], r["column_name"]) for r in cols})
 except Exception as e:
-    p("erro WMS:", e)
+    p("não consegui listar as tabelas:", str(e)[:150])
+for t, col in pares:
+    try:
+        with _db() as c:       # uma conexão por tabela: erro numa não derruba as outras (Postgres aborta a transação)
+            w = f"UPPER(CAST({col} AS TEXT)) = UPPER(?) OR CAST({col} AS TEXT) LIKE ?"
+            n = c.execute(f"SELECT COUNT(*) AS n FROM {t} WHERE {w}", (SKU, f"%{SKU}%")).fetchone()
+            n = n["n"] if hasattr(n, "keys") else n[0]
+            if n:
+                ex = c.execute(f"SELECT * FROM {t} WHERE {w} LIMIT 2", (SKU, f"%{SKU}%")).fetchall()
+                p(f"  {t}.{col}: {n} linha(s) | ex.: {curto([dict(e) for e in ex], 350)}")
+    except Exception as e:
+        p(f"  {t}.{col}: erro {str(e)[:100]}")
 
 # ─────────────────────────── 5) Tela do Bling (robô) ───────────────────────────
 if TELA and pid:
