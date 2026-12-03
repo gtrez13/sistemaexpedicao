@@ -75,11 +75,26 @@ def _pg():
 
 
 def _tabelas():
+    """Cria as tabelas UMA vez. 03/12 09:34: 'CREATE ... IF NOT EXISTS' no boot pede lock na tabela mesmo existindo e, com
+    uma conexão antiga segurando um UPDATE em inv_laudo, o gunicorn ficou preso antes de registrar as rotas (WMS fora do ar).
+    Agora: se as tabelas já existem (catálogo), não roda DDL nenhum; e o DDL tem timeout de 5 s."""
     global _ok_tab
     if _ok_tab:
         return
     pk = "BIGSERIAL PRIMARY KEY" if _pg() else "INTEGER PRIMARY KEY AUTOINCREMENT"
     with db_session() as c:
+        try:
+            if _pg():
+                n = c.execute("SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('inv_laudo','inv_cache')").fetchone()["n"]
+            else:
+                n = c.execute("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('inv_laudo','inv_cache')").fetchone()["n"]
+            if int(n) >= 2:
+                _ok_tab = True
+                return
+            if _pg():
+                c.execute("SET LOCAL statement_timeout = 5000")
+        except Exception:
+            pass
         c.execute(f"""CREATE TABLE IF NOT EXISTS inv_laudo (id {pk}, divergencia_id BIGINT, sku TEXT NOT NULL, sku_key TEXT, nome TEXT,
             status TEXT NOT NULL DEFAULT 'fila', pedido_por TEXT, criado_em BIGINT, comecou_em BIGINT, terminou_em BIGINT,
             dif DOUBLE PRECISION, explicado DOUBLE PRECISION, resumo TEXT, laudo TEXT, erro TEXT)""")
@@ -811,14 +826,14 @@ def varrer_full_negativo(forcar=False):
 
 # ─────────────────────────── rotas ───────────────────────────
 def registrar(bp):
-    _tabelas()
-    ligar_worker()
+    ligar_worker()                 # nada de banco no boot: as tabelas são criadas pelo worker (90 s depois) ou na 1ª rota
 
     @bp.get("/inventario/laudos")
     @login_required
     def laudos_listar():
         if not _gestor():
             return jsonify({"error": "Só admin ou supervisor."}), 403
+        _tabelas()
         st = request.args.get("status") or "abertas"
         with db_session() as c:
             if st == "todas":
@@ -860,6 +875,7 @@ def registrar(bp):
     def laudo_ver(did):
         if not _gestor():
             return jsonify({"error": "Só admin ou supervisor."}), 403
+        _tabelas()
         with db_session() as c:
             r = c.execute("SELECT * FROM inv_laudo WHERE divergencia_id=? ORDER BY id DESC LIMIT 1", (did,)).fetchone() \
                 or c.execute("SELECT * FROM inv_laudo WHERE id=?", (did,)).fetchone()
@@ -874,6 +890,7 @@ def registrar(bp):
     def laudo_rodar(did):
         if not _gestor():
             return jsonify({"error": "Só admin ou supervisor."}), 403
+        _tabelas()
         with db_session() as c:
             dv = c.execute("SELECT * FROM inv_divergencia WHERE id=?", (did,)).fetchone()
             if not dv:
@@ -887,6 +904,7 @@ def registrar(bp):
     def laudo_sku():
         if not _admin():
             return jsonify({"error": "Só admin."}), 403
+        _tabelas()
         sku = str((request.get_json(silent=True) or {}).get("sku") or "").strip()
         if not sku:
             return jsonify({"error": "sku"}), 400
