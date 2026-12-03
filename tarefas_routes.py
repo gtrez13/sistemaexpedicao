@@ -1864,6 +1864,38 @@ def registrar(bp):
         c.execute(f"""CREATE TABLE IF NOT EXISTS inv_scan (id {pk}, dia TEXT, sku TEXT, sku_key TEXT, nome TEXT, qtd DOUBLE PRECISION,
             bling DOUBLE PRECISION, separados DOUBLE PRECISION, bate INTEGER, div_id BIGINT, msg TEXT, porta_palet INTEGER, posicao INTEGER,
             por TEXT, em BIGINT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS inv_scan_andamento (por TEXT PRIMARY KEY, sku TEXT, sku_key TEXT, nome TEXT, qtd DOUBLE PRECISION, em BIGINT)""")
+
+    def _nome_sku(c, sku, kk):
+        for sql, arg in (("SELECT nome FROM produtos WHERE UPPER(sku)=UPPER(?)", sku), ("SELECT nome FROM mapa_localizacao WHERE sku_key=?", kk)):
+            try:
+                r = c.execute(sql, (arg,)).fetchone()
+                if r and r["nome"]:
+                    return r["nome"]
+            except Exception:
+                pass
+        return None
+
+    @bp.post("/inventario/scanner/andamento")
+    @login_required
+    def inventario_scanner_andamento():
+        """Quem está bipando o quê, agora: {sku, qtd} a cada bip; {sku: null} quando solta/termina."""
+        _tabelas()
+        d = request.get_json(silent=True) or {}
+        sku = str(d.get("sku") or "").strip()
+        eu, agora = _quem(), int(time.time())
+        with db_session() as c:
+            _tab_scan(c)
+            c.execute("DELETE FROM inv_scan_andamento WHERE por=?", (eu,))
+            if sku:
+                kk = _key(sku)
+                try:
+                    q = float(d.get("qtd") or 0)
+                except (TypeError, ValueError):
+                    q = 0
+                c.execute("INSERT INTO inv_scan_andamento (por, sku, sku_key, nome, qtd, em) VALUES (?,?,?,?,?,?)",
+                          (eu, sku, kk, _nome_sku(c, sku, kk), q, agora))
+        return jsonify({"ok": True})
 
     @bp.get("/inventario/scanner")
     @login_required
@@ -1874,12 +1906,21 @@ def registrar(bp):
             _tab_scan(c)
             rows = [dict(r) for r in c.execute("SELECT * FROM inv_scan WHERE dia=? ORDER BY id DESC LIMIT 300", (_hoje(),)).fetchall()]
             hoje = c.execute("SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN bate=1 THEN 1 ELSE 0 END),0) AS ok FROM inv_scan WHERE dia=?", (_hoje(),)).fetchone()
+            agora = int(time.time())
+            and_ = [dict(r) for r in c.execute("SELECT * FROM inv_scan_andamento WHERE em >= ? ORDER BY em DESC", (agora - 1800,)).fetchall()]
+            divs = [dict(r) for r in c.execute("SELECT id, sku, sku_key, nome, contado, contado1, bling, separados, contado_por, criado_em, decidido_por "
+                                                "FROM inv_divergencia WHERE status='aberta' ORDER BY criado_em DESC LIMIT 300").fetchall()]
         gestor = _gestor()
         for r in rows:
             if not gestor:
                 for k in ("bling", "separados", "msg"):
                     r.pop(k, None)
-        return jsonify({"itens": rows, "hoje": {"n": int(hoje["n"] or 0), "ok": int(hoje["ok"] or 0)}, "gestor": gestor, "eu": _quem()})
+        for r in divs:
+            if not gestor:
+                for k in ("bling", "separados"):
+                    r.pop(k, None)
+        return jsonify({"itens": rows, "hoje": {"n": int(hoje["n"] or 0), "ok": int(hoje["ok"] or 0)}, "andamento": and_, "divergentes": divs,
+                        "gestor": gestor, "eu": _quem(), "agora": agora})
 
     @bp.post("/inventario/scanner")
     @login_required
@@ -1907,14 +1948,8 @@ def registrar(bp):
         saldo, _pid, erro = _saldo_bling(sku)
         with db_session() as c:
             _tab_scan(c)
-            nome = None
-            for sql, arg in (("SELECT nome FROM produtos WHERE UPPER(sku)=UPPER(?)", sku), ("SELECT nome FROM mapa_localizacao WHERE sku_key=?", kk)):
-                try:
-                    r = c.execute(sql, (arg,)).fetchone()
-                    if r and r["nome"]:
-                        nome = r["nome"]; break
-                except Exception:
-                    pass
+            c.execute("DELETE FROM inv_scan_andamento WHERE por=?", (eu,))
+            nome = _nome_sku(c, sku, kk)
             sep = _separados(c, sku) if erro is None else 0
             bate = erro is None and (abs(q - saldo) < 1e-6 or (sep > 0 and abs(q + sep - saldo) < 1e-6))
             did = None
