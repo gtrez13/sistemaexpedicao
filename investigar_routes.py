@@ -264,10 +264,12 @@ def _lancamentos_bling(pid, deposito, desde):
                 for pag in range(1, 40):
                     url = (f"https://www.bling.com.br/Api/v3/estoques/list/lancamentos?criterio=ultimos&idProduto={pid}"
                            f"&idDeposito={dep}&pagina={pag}&dataIni=&dataFim=&tipoLancamento=&tipoOrigem=")
-                    rr = page.request.get(url, timeout=40000)
-                    if rr.status != 200:
-                        raise RuntimeError(f"lançamentos do Bling: HTTP {rr.status} {rr.text()[:150]}")
-                    dj = rr.json() or {}
+                    # pedido de DENTRO da página (mesmos cookies/cabeçalhos da tela): por fora o Bling devolve 404
+                    res = page.evaluate("""async (u) => { const r = await fetch(u, {credentials: 'include', headers: {'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json'}});
+                                           const t = await r.text(); return {status: r.status, text: t}; }""", url)
+                    if res["status"] != 200:
+                        raise RuntimeError(f"lançamentos do Bling: HTTP {res['status']} {res['text'][:150]}")
+                    dj = json.loads(res["text"] or "{}") or {}
                     lst = dj.get("data") if isinstance(dj.get("data"), list) else (dj.get("data") or {}).get("data") or []
                     if not lst:
                         break
@@ -362,9 +364,13 @@ def _ml_full(ml, sku, desde):
                 break
             off = 0
             while True:
-                op = ml._request("GET", "/stock/fulfillment/operations/search", params={
-                    "seller_id": uid, "inventory_id": inv, "date_from": t0.strftime("%Y-%m-%d"), "date_to": t1.strftime("%Y-%m-%d"),
-                    "limit": 100, "offset": off})
+                for tent in range(4):
+                    op = ml._request("GET", "/stock/fulfillment/operations/search", params={
+                        "seller_id": uid, "inventory_id": inv, "date_from": t0.strftime("%Y-%m-%d"), "date_to": t1.strftime("%Y-%m-%d"),
+                        "limit": 100, "offset": off})
+                    if op is not None and op.status_code == 429:
+                        time.sleep(5 * (tent + 1)); continue
+                    break
                 if op is None or op.status_code != 200:
                     out["erro"] = f"operações do Full: HTTP {getattr(op, 'status_code', '?')} {getattr(op, 'text', '')[:120]}"
                     break
@@ -448,7 +454,7 @@ def investigar(sku, divergencia_id=None):
         if abs(soma - bling_local) > 0.5:
             achados.append({"tipo": "LOTES_X_SALDO", "qtd": soma - bling_local, "grave": False,
                             "texto": f"Soma dos lotes no Bling = {soma:g}, saldo do depósito Local = {bling_local:g}: as saídas estão baixando o "
-                                     "depósito sem baixar o lote (lotes {', '.join(str(x.get('lote')) for x in lotes)})."})
+                                     "depósito sem baixar o lote (lotes " + ", ".join(str(x.get("lote")) for x in lotes) + ")."})
 
     # 3) kits
     kits = _kits_que_usam(bs, pid, sku)
