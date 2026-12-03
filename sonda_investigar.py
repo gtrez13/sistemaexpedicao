@@ -189,8 +189,10 @@ try:
         st = ml._request("GET", f"/inventories/{inv}/stock/fulfillment")
         p(f"  Full {inv}: estoque agora {curto(st.json() if st is not None and st.status_code == 200 else getattr(st, 'status_code', '?'), 300)}")
         res, t0, erro_op = [], INI, None
-        while t0 < datetime.now(BRT):           # o ML aceita no máximo 60 dias por consulta
+        while t0.date() < datetime.now(BRT).date():   # o ML aceita no máximo 60 dias por consulta (e date_from < date_to)
             t1 = min(t0 + timedelta(days=59), datetime.now(BRT))
+            if t1.date() <= t0.date():
+                break
             off = 0
             while True:
                 op = ml._request("GET", "/stock/fulfillment/operations/search", params={
@@ -212,6 +214,10 @@ try:
         if erro_op:
             p(f"    operações do Full: {erro_op}")
         json.dump(res, open(os.path.join(PASTA, f"ml_full_operacoes_{inv}.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        soma = {}
+        for x in res:
+            soma[x.get("type")] = soma.get(x.get("type"), 0) + int(((x.get("detail") or {}).get("available_quantity")) or 0)
+        p("    unidades por tipo de operação (disponível): " + ", ".join(f"{k}={v:+d}" for k, v in sorted(soma.items())))
         tipos = {}
         for x in res:
             t = x.get("type")
@@ -323,6 +329,47 @@ if TELA and pid:
             open(os.path.join(PASTA, "2b_depois_cliques.txt"), "w", encoding="utf-8").write(page.inner_text("body"))
             for ch in chamadas[n1:][:20]:
                 p(f"   chamada depois dos cliques: {ch['metodo']} {ch['status']} {ch['url'][:170]}")
+            for ch in chamadas:
+                if re.search(r"/produtos/lotes/(list|lancamentos/count)", ch["url"]):
+                    p(f"   resposta {ch['url'][40:140]}: {ch['resposta'][:700]}")
+            # ── Controle de Estoques: é onde o Bling mostra os lançamentos (a tela do produto manda ir para lá) ──
+            n2 = len(chamadas)
+            try:
+                page.locator("text=Estoque").first.hover(timeout=5000)
+                page.wait_for_timeout(1200)
+                links = page.eval_on_selector_all("a", "els => els.filter(e => e.offsetParent !== null).map(e => [e.innerText.trim(), e.href]).filter(x => x[0] && x[0].length < 60)")
+                menu = [l for l in links if re.search(r"estoque|invent|lan[çc]a|movimen|dep[óo]sito", l[0], re.I)]
+                p(f"   menu Estoque: {menu[:20]}")
+                alvo = next((l for l in menu if re.search(r"controle.*estoque", l[0], re.I)), None) or next((l for l in menu if re.search(r"estoque", l[0], re.I) and l[1]), None)
+                if alvo and alvo[1]:
+                    page.goto(alvo[1], wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(5000)
+                    p(f"   abri: {alvo[0]} -> {page.url}")
+                    try:
+                        cb = page.locator("input[placeholder*='esquis'], input[type=search], input[placeholder*='roduto']").first
+                        cb.fill(SKU, timeout=8000); cb.press("Enter"); page.wait_for_timeout(5000)
+                    except Exception as e:
+                        p(f"   (sem campo de busca: {str(e)[:80]})")
+                    page.screenshot(path=os.path.join(PASTA, "5_controle_estoque.png"), full_page=True)
+                    try:
+                        pl = page.get_by_text(re.compile(re.escape(SKU) + "|Pisseta|" + re.escape(str(prod.get("nome") or "")[:20]), re.I)).first
+                        pl.click(timeout=6000); page.wait_for_timeout(6000)
+                    except Exception as e:
+                        p(f"   (não cliquei no produto: {str(e)[:80]})")
+                    page.screenshot(path=os.path.join(PASTA, "6_lancamentos.png"), full_page=True)
+                    t6 = page.inner_text("body")
+                    open(os.path.join(PASTA, "6_lancamentos.txt"), "w", encoding="utf-8").write(t6)
+                    for linha in [l.strip() for l in t6.splitlines() if re.search(r"\d{2}/\d{2}/\d{2,4}", l)][:25]:
+                        p("   L|", linha[:180])
+                else:
+                    p("   não achei o item Controle de Estoques no menu")
+            except Exception as e:
+                p(f"   erro no Controle de Estoques: {str(e)[:150]}")
+            for ch in chamadas[n2:]:
+                if "bling.com.br" in ch["url"] and "google" not in ch["url"]:
+                    p(f"   CE chamada: {ch['metodo']} {ch['status']} {ch['url'][:170]}")
+                    if re.search(r"lan[çc]a|movim|estoque", ch["url"], re.I):
+                        p(f"      resposta: {ch['resposta'][:500]}")
             # rotas internas (mesma sessão da tela)
             lotes = []
             for ch in chamadas:
