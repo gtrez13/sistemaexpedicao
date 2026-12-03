@@ -1865,6 +1865,38 @@ def registrar(bp):
             bling DOUBLE PRECISION, separados DOUBLE PRECISION, bate INTEGER, div_id BIGINT, msg TEXT, porta_palet INTEGER, posicao INTEGER,
             por TEXT, em BIGINT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS inv_scan_andamento (por TEXT PRIMARY KEY, sku TEXT, sku_key TEXT, nome TEXT, qtd DOUBLE PRECISION, em BIGINT)""")
+        # coluna rodada (1ª contagem / recontagem) — sem ALTER às cegas: no Postgres um ALTER que falha aborta a transação
+        if PG:
+            tem = c.execute("SELECT 1 FROM information_schema.columns WHERE table_name='inv_scan' AND column_name='rodada'").fetchone()
+        else:
+            tem = any(x[1] == "rodada" for x in c.execute("PRAGMA table_info(inv_scan)").fetchall())
+        if not tem:
+            c.execute("ALTER TABLE inv_scan ADD COLUMN rodada INTEGER")
+
+    def _kit_bling(sku):
+        """-> (eh_kit, componentes[str]) pelo formato do produto no Bling (E = composição/kit). Erro -> (False, [])."""
+        try:
+            NA, bs = _bling()
+            r = NA._bling_req(bs._get, "/produtos", params={"codigo": sku, "limite": 5})
+            if r.status_code != 200:
+                return False, []
+            prods = [p for p in ((r.json() or {}).get("data") or []) if str(p.get("codigo", "")).lower() == sku.lower()]
+            if not prods:
+                return False, []
+            p = prods[0]
+            if str(p.get("formato") or "S").upper() != "E":
+                return False, []
+            comps = []
+            try:
+                d = NA._bling_req(bs._get, f"/produtos/{int(p['id'])}")
+                for cmp_ in (((d.json() or {}).get("data") or {}).get("estrutura") or {}).get("componentes") or []:
+                    pr = cmp_.get("produto") or {}
+                    comps.append(f"{pr.get('codigo') or pr.get('id')} x{cmp_.get('quantidade') or 1:g}")
+            except Exception:
+                pass
+            return True, comps
+        except Exception:
+            return False, []
 
     def _nome_sku(c, sku, kk):
         for sql, arg in (("SELECT nome FROM produtos WHERE UPPER(sku)=UPPER(?)", sku), ("SELECT nome FROM mapa_localizacao WHERE sku_key=?", kk)):
@@ -1905,6 +1937,8 @@ def registrar(bp):
         with db_session() as c:
             _tab_scan(c)
             rows = [dict(r) for r in c.execute("SELECT * FROM inv_scan WHERE dia=? ORDER BY id DESC LIMIT 300", (_hoje(),)).fetchall()]
+            for r in rows:
+                r["recontar"] = bool(not r.get("bate") and r.get("div_id") is None and (r.get("rodada") or 1) == 1)
             hoje = c.execute("SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN bate=1 THEN 1 ELSE 0 END),0) AS ok FROM inv_scan WHERE dia=?", (_hoje(),)).fetchone()
             agora = int(time.time())
             and_ = [dict(r) for r in c.execute("SELECT * FROM inv_scan_andamento WHERE em >= ? ORDER BY em DESC", (agora - 1800,)).fetchall()]
@@ -1945,6 +1979,14 @@ def registrar(bp):
         except (TypeError, ValueError):
             pp = p = None
         eu, agora = _quem(), int(time.time())
+        # Biel 03/12: kit (composição) não se conta — só o produto base ("código pai"). O estoque do kit é derivado.
+        eh_kit, comps = _kit_bling(sku)
+        if eh_kit:
+            with db_session() as c:
+                _tab_scan(c)
+                c.execute("DELETE FROM inv_scan_andamento WHERE por=?", (eu,))
+            return jsonify({"error": f"{sku} é um KIT no Bling: não se conta kit, conte o produto base" + (f" ({', '.join(comps)})" if comps else "") + ".",
+                            "kit": True, "componentes": comps}), 409
         saldo, _pid, erro = _saldo_bling(sku)
         with db_session() as c:
             _tab_scan(c)
@@ -1953,6 +1995,18 @@ def registrar(bp):
             sep = _separados(c, sku) if erro is None else 0
             bate = erro is None and (abs(q - saldo) < 1e-6 or (sep > 0 and abs(q + sep - saldo) < 1e-6))
             did = None
+            # não bateu: a 1ª vez pede pra contar DE NOVO (Biel 03/12: "aí temos certeza"); só a 2ª vira divergência
+            primeira = None
+            if not bate:
+                primeira = c.execute("SELECT id, qtd FROM inv_scan WHERE dia=? AND sku_key=? AND bate=0 AND COALESCE(rodada,1)=1 AND em>=? "
+                                     "AND div_id IS NULL ORDER BY id DESC LIMIT 1", (_hoje(), kk, agora - 4 * 3600)).fetchone()
+                if not primeira:
+                    sid = _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, separados, bate, div_id, msg, porta_palet, posicao, por, em, rodada) "
+                                  "VALUES (?,?,?,?,?,?,?,0,NULL,?,?,?,?,?,1)", (_hoje(), sku, kk, nome, q, saldo, sep, erro, pp, p, eu, agora))
+                    item = {"id": sid, "sku": sku, "nome": nome, "qtd": q, "bate": False, "recontar": True, "por": eu, "em": agora}
+                    if _gestor():
+                        item.update({"bling": saldo, "separados": sep, "msg": erro})
+                    return jsonify({"ok": True, "bate": False, "recontar": True, "item": item})
             if not bate:
                 aberta = c.execute("SELECT id FROM inv_divergencia WHERE sku_key=? AND status='aberta' ORDER BY id DESC LIMIT 1", (kk,)).fetchone()
                 locais = json.dumps([[pp or 0, p or 0, q]])
@@ -1961,9 +2015,11 @@ def registrar(bp):
                     c.execute("UPDATE inv_divergencia SET contado1=contado, contado=?, bling=?, separados=?, locais=?, contado_por=?, bling_msg=? WHERE id=?",
                               (q, saldo, sep, locais, eu, erro, did))
                 else:
-                    did = _ins(c, "INSERT INTO inv_divergencia (tarefa_id, mes, sku, sku_key, nome, locais, contado, bling, separados, status, "
-                                  "criado_em, contado_por, bling_msg) VALUES (0,?,?,?,?,?,?,?,?,'aberta',?,?,?)",
-                               (_mes(), sku, kk, nome, locais, q, saldo, sep, agora, eu, erro))
+                    did = _ins(c, "INSERT INTO inv_divergencia (tarefa_id, mes, sku, sku_key, nome, locais, contado, contado1, bling, separados, status, "
+                                  "criado_em, contado_por, bling_msg) VALUES (0,?,?,?,?,?,?,?,?,?,'aberta',?,?,?)",
+                               (_mes(), sku, kk, nome, locais, q, float(primeira["qtd"]) if primeira else None, saldo, sep, agora, eu, erro))
+                if primeira:
+                    c.execute("UPDATE inv_scan SET div_id=? WHERE id=?", (did, int(primeira["id"])))
             if pp is not None and q > 0:              # bipou a placa: o mapa aprende onde o produto está
                 try:
                     if not c.execute("SELECT 1 FROM mapa_localizacao WHERE sku_key=? AND porta_palet=? AND posicao=?", (kk, pp, p)).fetchone():
@@ -1971,8 +2027,8 @@ def registrar(bp):
                                   (kk, sku, nome, pp, p, agora))
                 except Exception:
                     pass
-            sid = _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, separados, bate, div_id, msg, porta_palet, posicao, por, em) "
-                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (_hoje(), sku, kk, nome, q, saldo, sep, 1 if bate else 0, did, erro, pp, p, eu, agora))
+            sid = _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, separados, bate, div_id, msg, porta_palet, posicao, por, em, rodada) "
+                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (_hoje(), sku, kk, nome, q, saldo, sep, 1 if bate else 0, did, erro, pp, p, eu, agora, 2 if primeira else 1))
             # se tem inventário geral por lista aberto, marca lá também (some da lista)
             try:
                 g = _geral_aberto(c)
