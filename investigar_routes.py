@@ -45,6 +45,11 @@ except ImportError:                                            # pragma: no cove
     from db.database import db_session
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+try:                                   # script avulso (venv/bin/python -c ...) também cai no banco certo
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(BASE_DIR, ".env"))
+except Exception:
+    pass
 BRT = timezone(timedelta(hours=-3))
 LIGADO = (os.environ.get("INV_INVESTIGA", "1") or "1").strip() not in ("0", "false", "False")
 DIAS = int(os.environ.get("INV_INVESTIGA_DIAS", "180") or 180)
