@@ -2101,7 +2101,14 @@ def registrar(bp):
         c.execute("DELETE FROM inv_scan WHERE dia>=? AND msg LIKE ?", (_ini(c), NAO_ACHOU + "%"))
 
     def _nome_sku(c, sku, kk):
-        for sql, arg in (("SELECT nome FROM produtos WHERE UPPER(sku)=UPPER(?)", sku), ("SELECT nome FROM mapa_localizacao WHERE sku_key=?", kk)):
+        """Nome do produto pelas tabelas do WMS (sem chamar o Bling). Biel 04/12: 'só SKU a gente não identifica'."""
+        kz = _kz(sku or kk)
+        for sql, arg in (("SELECT nome FROM produtos WHERE UPPER(sku)=UPPER(?)", sku),
+                         ("SELECT nome FROM mapa_produto_cache WHERE LTRIM(sku_key,'0')=? AND nome IS NOT NULL AND nome<>''", kz),
+                         ("SELECT nome FROM inv_scan_cod WHERE codigo=? AND nome IS NOT NULL AND nome<>''", str(sku or "").lower()),
+                         ("SELECT nome FROM inv_geral_sku WHERE LTRIM(sku_key,'0')=? AND nome IS NOT NULL AND nome<>'' ORDER BY geral_id DESC", kz),
+                         ("SELECT nome FROM mapa_localizacao WHERE sku_key=? AND nome IS NOT NULL AND nome<>''", kk),
+                         ("SELECT nome FROM inv_scan WHERE LTRIM(sku_key,'0')=? AND nome IS NOT NULL AND nome<>'' ORDER BY id DESC", kz)):
             try:
                 r = c.execute(sql, (arg,)).fetchone()
                 if r and r["nome"]:
@@ -2109,6 +2116,53 @@ def registrar(bp):
             except Exception:
                 pass
         return None
+
+    _nomes = {"rodando": False, "tentou": {}}
+
+    def _sem_cadastro(c, sku):
+        """True = o Bling já respondeu que esse código não é de nenhum produto (nas últimas 6 h)."""
+        try:
+            r = c.execute("SELECT achou, consultado_em FROM mapa_produto_cache WHERE LTRIM(sku_key,'0')=?", (_kz(sku),)).fetchone()
+            return bool(r and not r["achou"] and int(time.time()) - int(r["consultado_em"] or 0) < 6 * 3600)
+        except Exception:
+            return False
+
+    def _buscar_nomes(skus):
+        """Produto que o WMS não sabe o nome: pergunta ao Bling por trás (porta do mapa: devagar e para no 1º 429),
+        grava no cache de produtos e nas contagens/divergências. A tela mostra o nome na próxima atualização."""
+        agora = time.time()
+        tentou = _nomes["tentou"]
+        fila = [k for k in dict.fromkeys(x for x in skus if x) if agora - tentou.get(_kz(k), 0) > 600]
+        if _nomes["rodando"] or not fila:
+            return
+        _nomes["rodando"] = True
+
+        def rodar():
+            try:
+                import mapa_routes as MR
+                for sku in fila[:40]:
+                    tentou[_kz(sku)] = time.time()
+                    try:
+                        nome, foto, completo = MR._consultar_bling(sku)
+                    except Exception:
+                        break                                    # Bling em pausa (429/rede): tenta de novo em 10 min
+                    kz, key = _kz(sku), MR._key(sku)
+                    with db_session() as c:
+                        if completo and key:
+                            c.execute("""INSERT INTO mapa_produto_cache (sku_key, nome, foto, achou, consultado_em) VALUES (?,?,?,?,?)
+                                         ON CONFLICT (sku_key) DO UPDATE SET nome=EXCLUDED.nome, foto=EXCLUDED.foto,
+                                         achou=EXCLUDED.achou, consultado_em=EXCLUDED.consultado_em""",
+                                      (key, nome, MR._foto_ok(foto), 1 if (nome or foto) else 0, int(time.time())))
+                        if nome:
+                            for t in ("inv_divergencia", "inv_scan", "inv_recontar"):
+                                c.execute(f"UPDATE {t} SET nome=? WHERE LTRIM(sku_key,'0')=? AND (nome IS NULL OR nome='')", (nome, kz))
+                            c.execute("UPDATE inv_scan_cod SET nome=? WHERE codigo=? AND (nome IS NULL OR nome='')", (nome, str(sku).lower()))
+                    time.sleep(0.3)
+            except Exception as e:
+                _LOG.warning("[inv-nomes] %s", e)
+            finally:
+                _nomes["rodando"] = False
+        threading.Thread(target=rodar, daemon=True, name="inv-nomes").start()
 
     @bp.post("/inventario/scanner/andamento")
     @login_required
@@ -2203,6 +2257,21 @@ def registrar(bp):
             _scan_limpar_fantasmas(c)
         except Exception:
             pass
+        # produto contado sem nome (Bling fora do ar na hora do bip): completa pelo WMS; o que faltar, pergunta ao Bling por trás
+        try:
+            faltam = []
+            for r in c.execute("SELECT DISTINCT sku, sku_key FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND (nome IS NULL OR nome='') "
+                               "UNION SELECT DISTINCT sku, sku_key FROM inv_divergencia WHERE status='aberta' AND (nome IS NULL OR nome='')",
+                               (_ini(c),)).fetchall():
+                nm = _nome_sku(c, r["sku"], r["sku_key"])
+                if nm:
+                    for t in ("inv_scan", "inv_divergencia"):
+                        c.execute(f"UPDATE {t} SET nome=? WHERE LTRIM(sku_key,'0')=? AND (nome IS NULL OR nome='')", (nm, _kz(r["sku_key"])))
+                elif not _sem_cadastro(c, r["sku"]):
+                    faltam.append(r["sku"])
+            _buscar_nomes(faltam)
+        except Exception as e:
+            _LOG.warning("[inv-nomes] reconciliar: %s", e)
         # inventário geral aberto: produto que já foi bipado hoje não pode continuar como "falta contar" (Biel 03/12: "37% é pouco")
         try:
             ga = _geral_aberto(c)
@@ -2473,7 +2542,7 @@ def registrar(bp):
             for r in c.execute("SELECT * FROM inv_recontar WHERE status IN ('pendente','recontando') OR (status='feita' AND terminou_em >= ?) "
                                "ORDER BY id", (agora - 2 * 86400,)).fetchall():
                 rec[_kz(r["sku_key"])] = dict(r)                  # o mais recente de cada produto fica
-            vistos, itens = set(), []
+            vistos, itens, sem_nome = set(), [], []
             for d in divs:
                 kz = _kz(d["sku_key"])
                 if kz in vistos:
@@ -2486,7 +2555,15 @@ def registrar(bp):
                     est = "recontando"
                 elif r and r["status"] == "feita":
                     est = "recontado"                             # recontou e ainda não bateu
-                it = {"div_id": d["id"], "sku": d["sku"], "nome": d["nome"], "locais": loc(d["sku_key"]), "estado": est,
+                nome = d["nome"] or _nome_sku(c, d["sku"], d["sku_key"])
+                sem_cad = False
+                if not nome:
+                    sem_cad = _sem_cadastro(c, d["sku"])
+                    if not sem_cad:
+                        sem_nome.append(d["sku"])
+                elif not d["nome"]:
+                    c.execute("UPDATE inv_divergencia SET nome=? WHERE id=?", (nome, d["id"]))
+                it = {"div_id": d["id"], "sku": d["sku"], "nome": nome, "sem_cadastro": sem_cad, "locais": loc(d["sku_key"]), "estado": est,
                       "por": r["por"] if r else None, "quando": (r["terminou_em"] or r["comecou_em"]) if r else None,
                       "recont_id": r["id"] if r and r["status"] in ("pendente", "recontando") else None,
                       "_ord": abs(dif) if dif is not None else 0}
@@ -2503,6 +2580,7 @@ def registrar(bp):
                 if gestor:
                     it.update({"antes": r["antes"], "depois": r["depois"]})
                 itens.append(it)
+        _buscar_nomes(sem_nome)
         ordem = {"recontando": 1, "livre": 2, "recontado": 3, "resolvido": 4}
         itens.sort(key=lambda x: (0 if (x["estado"] == "recontando" and x["por"] == eu) else ordem[x["estado"]], -x["_ord"], (x["nome"] or "")))
         for x in itens:
