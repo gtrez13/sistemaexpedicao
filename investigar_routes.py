@@ -361,21 +361,52 @@ def _lancamentos_bling(pid, deposito, desde):
         b = pw.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
         ctx = b.new_context(storage_state=est if os.path.exists(est) else None, user_agent=UA, locale="pt-BR", viewport={"width": 1400, "height": 900})
         page = ctx.new_page()
+        # Biel 04/12 (sonda): a própria tela do Bling chama /estoques/list/lancamentos e recebe 200; o nosso fetch recebia
+        # 404 RESOURCE_NOT_FOUND (faltava algum cabeçalho da tela). Agora: deixa a TELA fazer a 1ª chamada, copia os
+        # cabeçalhos dela e usa os mesmos nas páginas seguintes.
+        cap = {}
+
+        def _req(rq):
+            if "/estoques/list/lancamentos" in rq.url and "h" not in cap:
+                try:
+                    cap["h"] = rq.all_headers()
+                except Exception:
+                    cap["h"] = dict(rq.headers)
+
+        def _resp(rs):
+            if "/estoques/list/lancamentos" in rs.url and "pag1" not in cap and rs.status == 200:
+                try:
+                    cap["pag1"] = (rs.url, rs.text())
+                except Exception:
+                    pass
+        page.on("request", _req)
+        page.on("response", _resp)
         try:
             page.goto(f"https://www.bling.com.br/estoque.php?buscaid={pid}", wait_until="domcontentloaded", timeout=60000)
             _Tela().garantir_logado(page)
-            if "estoque.php" not in page.url:
+            if "estoque.php" not in page.url or "h" not in cap:
                 page.goto(f"https://www.bling.com.br/estoque.php?buscaid={pid}", wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(1500)
+            for _ in range(40):                       # espera a tela pedir os lançamentos (até ~20 s)
+                if "pag1" in cap:
+                    break
+                page.wait_for_timeout(500)
+            proibidos = {"cookie", "host", "content-length", "connection", "accept-encoding", "user-agent", "referer", "origin"}
+            hdr = {k: v for k, v in (cap.get("h") or {}).items() if not k.startswith(":") and not k.startswith("sec-") and k.lower() not in proibidos}
+            hdr.setdefault("X-Requested-With", "XMLHttpRequest")
+            hdr.setdefault("Accept", "application/json")
             for dep in ([deposito] if deposito else [""]):
                 for pag in range(1, 40):
                     url = (f"https://www.bling.com.br/Api/v3/estoques/list/lancamentos?criterio=ultimos&idProduto={pid}"
                            f"&idDeposito={dep}&pagina={pag}&dataIni=&dataFim=&tipoLancamento=&tipoOrigem=")
-                    # pedido de DENTRO da página (mesmos cookies/cabeçalhos da tela): por fora o Bling devolve 404
-                    res = page.evaluate("""async (u) => { const r = await fetch(u, {credentials: 'include', headers: {'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json'}});
-                                           const t = await r.text(); return {status: r.status, text: t}; }""", url)
+                    p1 = cap.get("pag1")
+                    if pag == 1 and p1 and f"idProduto={pid}" in p1[0] and f"idDeposito={dep}&" in p1[0]:
+                        res = {"status": 200, "text": p1[1]}            # a própria tela já trouxe a página 1
+                    else:
+                        res = page.evaluate("""async ([u, h]) => { const r = await fetch(u, {credentials: 'include', headers: h});
+                                               const t = await r.text(); return {status: r.status, text: t}; }""", [url, hdr])
                     if res["status"] != 200:
-                        raise RuntimeError(f"lançamentos do Bling: HTTP {res['status']} {res['text'][:150]}")
+                        raise RuntimeError(f"lançamentos do Bling: HTTP {res['status']} (tela {'pediu' if cap.get('h') else 'NÃO pediu'}; "
+                                           f"cabeçalhos {sorted(hdr)[:8]}) {res['text'][:120]}")
                     dj = json.loads(res["text"] or "{}") or {}
                     lst = dj.get("data") if isinstance(dj.get("data"), list) else (dj.get("data") or {}).get("data") or []
                     if not lst:
