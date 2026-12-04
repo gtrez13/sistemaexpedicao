@@ -863,9 +863,16 @@ def investigar(sku, divergencia_id=None):
                 explicado += min(a["qtd"], dif - explicado)
         resto = dif - explicado
         if abs(resto) >= 1:
-            achados.append({"tipo": "SEM_EXPLICACAO", "qtd": resto, "grave": True,
-                            "texto": f"{abs(resto):g} unidade(s) {'a mais no galpão' if resto > 0 else 'a menos no galpão'} sem explicação nos registros: "
-                                     "pode ser saída sem bip (retirada manual, amostra, quebra) ou contagem errada."})
+            neg = next((a for a in achados if a["tipo"] == "BLING_NEGATIVO"), None)
+            if neg and resto > 0 and abs(float(neg["qtd"]) - resto) < 0.5:
+                # Seladora 04/12: a pista do Bling negativo bate certinho com a sobra -> diz isso em vez de "sem explicação"
+                achados.append({"tipo": "SEM_EXPLICACAO", "qtd": resto, "grave": True, "bate_pista": True,
+                                "texto": f"{resto:g} unidade(s) a mais no galpão que nenhum registro explica direto, mas BATE com a pista do Bling negativo abaixo "
+                                         "(o Bling ficou abaixo do real desde então). Muito provável que a contagem esteja certa."})
+            else:
+                achados.append({"tipo": "SEM_EXPLICACAO", "qtd": resto, "grave": True,
+                                "texto": f"{abs(resto):g} unidade(s) {'a mais no galpão' if resto > 0 else 'a menos no galpão'} sem explicação nos registros: "
+                                         "pode ser saída sem bip (retirada manual, amostra, quebra) ou contagem errada."})
     # Biel 04/12: "o Bling está sempre errado no Full do Meli" — o FULL do Bling não explica a diferença do galpão (Local).
     # Principal = a causa da diferença do galpão; o Full (Bling x estoque real no ML) vai pro fim, como bloco separado.
     LOCAL = CAUSAS_CONCRETAS | {"SEM_EXPLICACAO"}
@@ -909,7 +916,9 @@ def _sugestao(achados, real_full, full_neg):
         s.append("Pedido baixou o estoque em dobro: estornar a saída repetida no Bling (ou usar 'Ajustar no Bling' só para essas unidades).")
     if "BALANCO" in tipos:
         s.append("Olhar os balanços manuais listados: quem fez e por quê.")
-    if "SEM_EXPLICACAO" in tipos:
+    if any(a["tipo"] == "SEM_EXPLICACAO" and a.get("bate_pista") for a in achados):
+        s.append("A sobra bate com a pista do Bling negativo: 'Ajustar no Bling'.")
+    elif "SEM_EXPLICACAO" in tipos:
         s.append("O que sobrou sem explicação: 'Ajustar no Bling' (ou Recontar se tiver dúvida na contagem).")
     if corrige_na_origem:
         s.append("ATENÇÃO: se corrigir pela origem (nota, entrada, 'Achei', saída do pedido), essas unidades já entram no Bling por lá — "
