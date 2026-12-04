@@ -1962,6 +1962,12 @@ def registrar(bp):
             tem = c.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='inv_scan_uid'").fetchone()
         if not tem:
             c.execute("CREATE UNIQUE INDEX inv_scan_uid ON inv_scan (uid)")
+        if PG:
+            tem = c.execute("SELECT 1 FROM information_schema.columns WHERE table_name='inv_scan' AND column_name='descartado'").fetchone()
+        else:
+            tem = any(x[1] == "descartado" for x in c.execute("PRAGMA table_info(inv_scan)").fetchall())
+        if not tem:
+            c.execute("ALTER TABLE inv_scan ADD COLUMN descartado INTEGER")
         c.execute("""CREATE TABLE IF NOT EXISTS inv_scan_cod (codigo TEXT PRIMARY KEY, sku TEXT, nome TEXT, kit INTEGER, comps TEXT, em BIGINT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS inv_scan_fila (por TEXT PRIMARY KEY, n INTEGER, em BIGINT)""")
 
@@ -2085,11 +2091,11 @@ def registrar(bp):
     def _scan_limpar_fantasmas(c):
         """Contagens de hoje de código que não é produto (leitura errada da câmera): apaga e encerra a divergência."""
         agora = int(time.time())
-        for r in c.execute("SELECT DISTINCT sku_key FROM inv_scan WHERE dia=? AND msg LIKE ?", (_hoje(), NAO_ACHOU + "%")).fetchall():
+        for r in c.execute("SELECT DISTINCT sku_key FROM inv_scan WHERE dia>=? AND msg LIKE ?", (_ini(c), NAO_ACHOU + "%")).fetchall():
             c.execute("UPDATE inv_divergencia SET status='mantida', decidido_por='SCANNER', decidido_em=?, bling_msg=? "
                       "WHERE sku_key=? AND status='aberta' AND bling_msg LIKE ?",
                       (agora, "Código lido não é de nenhum produto (leitura errada da câmera): descartado.", r["sku_key"], NAO_ACHOU + "%"))
-        c.execute("DELETE FROM inv_scan WHERE dia=? AND msg LIKE ?", (_hoje(), NAO_ACHOU + "%"))
+        c.execute("DELETE FROM inv_scan WHERE dia>=? AND msg LIKE ?", (_ini(c), NAO_ACHOU + "%"))
 
     def _nome_sku(c, sku, kk):
         for sql, arg in (("SELECT nome FROM produtos WHERE UPPER(sku)=UPPER(?)", sku), ("SELECT nome FROM mapa_localizacao WHERE sku_key=?", kk)):
@@ -2136,6 +2142,18 @@ def registrar(bp):
             _LOG.warning("[inv-andamento] %s", e)
         return jsonify({"ok": True})
 
+    def _ini(c):
+        """Desde quando somar as contagens (Biel 04/12: "não bipei só 5" — a soma zerava todo dia e o inventário é de vários
+        dias). Inventário geral aberto: desde o dia em que ele começou. Senão INV_SCAN_DESDE (AAAA-MM-DD) ou hoje."""
+        try:
+            g = _geral_aberto(c)
+            if g and g["criado_em"]:
+                return time.strftime("%Y-%m-%d", _br(int(g["criado_em"])))
+        except Exception:
+            pass
+        d = (os.environ.get("INV_SCAN_DESDE") or "").strip()
+        return d if len(d) == 10 else _hoje()
+
     def _kz(kk):
         """Chave de cruzamento do scanner: SKU minúsculo e sem zeros à esquerda (etiqueta, busca manual e Bling às vezes
         diferem só nisso). Biel 03/12: "bipei o X, achei mais do X e contei na mão, não somou"."""
@@ -2146,7 +2164,7 @@ def registrar(bp):
         """Soma TODAS as contagens de hoje desse produto (bip + na mão + outros cantos + outras pessoas) e confere o total
         com o Bling: abre/atualiza a divergência se não bate, fecha sozinha se passou a bater. -> (total, n, bate, div_id)."""
         kz = _kz(kk)
-        t = c.execute("SELECT COALESCE(SUM(qtd),0) AS t, COUNT(*) AS n FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=?", (_hoje(), kz)).fetchone()
+        t = c.execute("SELECT COALESCE(SUM(qtd),0) AS t, COUNT(*) AS n FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?", (_ini(c), kz)).fetchone()
         total, n = float(t["t"] or 0), int(t["n"] or 0)
         sep = float(sep or 0)
         bate = erro is None and saldo is not None and (abs(total - float(saldo)) < 1e-6 or (sep > 0 and abs(total + sep - float(saldo)) < 1e-6))
@@ -2165,8 +2183,8 @@ def registrar(bp):
         elif aberta:
             c.execute("UPDATE inv_divergencia SET status='resolvida', valor=?, decidido_por='SCANNER', decidido_em=?, bling_msg=? WHERE id=?",
                       (total, agora, f"Bateu com o Bling somando {n} contagens (total {total:g}).", int(aberta["id"])))
-        c.execute("UPDATE inv_scan SET bate=?, div_id=? WHERE dia=? AND LTRIM(sku_key,'0')=? AND (COALESCE(bate,-1)<>? OR COALESCE(div_id,-1)<>?)",
-                  (1 if bate else 0, did, _hoje(), kz, 1 if bate else 0, did if did is not None else -1))
+        c.execute("UPDATE inv_scan SET bate=?, div_id=? WHERE dia>=? AND LTRIM(sku_key,'0')=? AND (COALESCE(bate,-1)<>? OR COALESCE(div_id,-1)<>?)",
+                  (1 if bate else 0, did, _ini(c), kz, 1 if bate else 0, did if did is not None else -1))
         return total, n, bate, did
 
     _recon = {"em": 0}
@@ -2187,25 +2205,25 @@ def registrar(bp):
             ga = _geral_aberto(c)
             if ga and ga["status"] == "procurando":
                 for r in c.execute("SELECT gs.sku_key AS gk, s.kz, s.total FROM inv_geral_sku gs JOIN (SELECT LTRIM(sku_key,'0') AS kz, SUM(qtd) AS total "
-                                   "FROM inv_scan WHERE dia=? AND (msg IS NULL OR msg NOT LIKE ?) GROUP BY LTRIM(sku_key,'0')) s "
+                                   "FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND (msg IS NULL OR msg NOT LIKE ?) GROUP BY LTRIM(sku_key,'0')) s "
                                    "ON LTRIM(gs.sku_key,'0') = s.kz WHERE gs.geral_id=? AND gs.status IN ('nao_contado','contar_de_novo')",
-                                   (_hoje(), NAO_ACHOU + "%", int(ga["id"]))).fetchall():
-                    u = c.execute("SELECT bling, separados, bate, div_id, msg, por FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? "
-                                  "AND (bling IS NOT NULL OR msg IS NOT NULL) ORDER BY id DESC LIMIT 1", (_hoje(), r["kz"])).fetchone()
+                                   (_ini(c), NAO_ACHOU + "%", int(ga["id"]))).fetchall():
+                    u = c.execute("SELECT bling, separados, bate, div_id, msg, por FROM inv_scan WHERE dia>=? AND LTRIM(sku_key,'0')=? "
+                                  "AND (bling IS NOT NULL OR msg IS NOT NULL) ORDER BY id DESC LIMIT 1", (_ini(c), r["kz"])).fetchone()
                     if not u:
                         continue                    # ainda conferindo: marca na próxima volta
                     _gsku_gravar(c, int(ga["id"]), r["gk"], status="ok" if u["bate"] else "divergente", contado=float(r["total"] or 0),
                                  bling=u["bling"], separados=u["separados"], div_id=u["div_id"], por=u["por"], trava_por=None, trava_em=None, msg=u["msg"])
         except Exception as e:
             _LOG.warning("[inv-geral-sync] %s", e)
-        for g in c.execute("SELECT LTRIM(sku_key,'0') AS kz, MAX(sku_key) AS kk FROM inv_scan WHERE dia=? AND bling IS NULL AND msg IS NULL "
-                           "AND em < ? GROUP BY LTRIM(sku_key,'0')", (_hoje(), agora - 45)).fetchall():
+        for g in c.execute("SELECT LTRIM(sku_key,'0') AS kz, MAX(sku_key) AS kk FROM inv_scan WHERE dia>=? AND bling IS NULL AND msg IS NULL "
+                           "AND em < ? GROUP BY LTRIM(sku_key,'0')", (_ini(c), agora - 45)).fetchall():
             _conf_enfileirar(g["kk"])               # ficou sem conferir (servidor reiniciou no meio): confere agora
-        for g in c.execute("SELECT LTRIM(sku_key,'0') AS kz, MAX(sku_key) AS kk FROM inv_scan WHERE dia=? GROUP BY LTRIM(sku_key,'0')", (_hoje(),)).fetchall():
-            if c.execute("SELECT 1 FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? AND bling IS NULL AND msg IS NULL LIMIT 1", (_hoje(), g["kz"])).fetchone():
+        for g in c.execute("SELECT LTRIM(sku_key,'0') AS kz, MAX(sku_key) AS kk FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 GROUP BY LTRIM(sku_key,'0')", (_ini(c),)).fetchall():
+            if c.execute("SELECT 1 FROM inv_scan WHERE dia>=? AND LTRIM(sku_key,'0')=? AND bling IS NULL AND msg IS NULL LIMIT 1", (_ini(c), g["kz"])).fetchone():
                 continue                            # tem contagem esperando a fila: ela confere
-            u = c.execute("SELECT sku, nome, bling, separados, msg, por, em FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? "
-                          "AND (bling IS NOT NULL OR msg IS NOT NULL) ORDER BY id DESC LIMIT 1", (_hoje(), g["kz"])).fetchone()
+            u = c.execute("SELECT sku, nome, bling, separados, msg, por, em FROM inv_scan WHERE dia>=? AND LTRIM(sku_key,'0')=? "
+                          "AND (bling IS NOT NULL OR msg IS NOT NULL) ORDER BY id DESC LIMIT 1", (_ini(c), g["kz"])).fetchone()
             if not u or (u["bling"] is None and not u["msg"]) or str(u["msg"] or "").startswith(NAO_ACHOU):
                 continue
             try:
@@ -2217,15 +2235,15 @@ def registrar(bp):
     def _scan_totais(c, gestor):
         """Hoje, por produto: soma de todas as contagens parciais (Biel 03/12: produto espalhado -> bipa de novo e SOMA)."""
         rows = c.execute("SELECT LTRIM(sku_key,'0') AS kz, MAX(sku_key) AS sku_key, MAX(sku) AS sku, MAX(nome) AS nome, SUM(qtd) AS total, "
-                         "COUNT(*) AS n, MAX(em) AS em FROM inv_scan WHERE dia=? GROUP BY LTRIM(sku_key,'0') ORDER BY MAX(em) DESC", (_hoje(),)).fetchall()
+                         "COUNT(*) AS n, MAX(em) AS em FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 GROUP BY LTRIM(sku_key,'0') ORDER BY MAX(em) DESC", (_ini(c),)).fetchall()
         out = []
         for r in rows:
             d = {"sku_key": r["sku_key"], "sku": r["sku"], "nome": r["nome"], "total": float(r["total"] or 0), "contagens": int(r["n"]), "em": int(r["em"] or 0)}
             if gestor:
-                u = c.execute("SELECT bling, separados, bate, div_id, msg FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? "
-                              "AND (bling IS NOT NULL OR msg IS NOT NULL) ORDER BY id DESC LIMIT 1", (_hoje(), r["kz"])).fetchone()
-                pend = c.execute("SELECT 1 FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? AND bling IS NULL AND msg IS NULL LIMIT 1",
-                                 (_hoje(), r["kz"])).fetchone()
+                u = c.execute("SELECT bling, separados, bate, div_id, msg FROM inv_scan WHERE dia>=? AND LTRIM(sku_key,'0')=? "
+                              "AND (bling IS NOT NULL OR msg IS NOT NULL) ORDER BY id DESC LIMIT 1", (_ini(c), r["kz"])).fetchone()
+                pend = c.execute("SELECT 1 FROM inv_scan WHERE dia>=? AND LTRIM(sku_key,'0')=? AND bling IS NULL AND msg IS NULL LIMIT 1",
+                                 (_ini(c), r["kz"])).fetchone()
                 if u and not pend:
                     d.update({"bling": u["bling"], "separados": u["separados"], "bate": bool(u["bate"]), "div_id": u["div_id"], "msg": u["msg"]})
                 else:
@@ -2250,6 +2268,7 @@ def registrar(bp):
             agora = int(time.time())
             and_ = [dict(r) for r in c.execute("SELECT * FROM inv_scan_andamento WHERE em >= ? ORDER BY em DESC", (agora - 1800,)).fetchall()]
             _scan_reconciliar(c)
+            ini_inv = _ini(c)
             totais = _scan_totais(c, gestor)
             pessoas, filas, conferindo = [], [], 0
             if gestor:
@@ -2257,8 +2276,8 @@ def registrar(bp):
                     "SELECT por, COUNT(*) AS contagens, COALESCE(SUM(qtd),0) AS unidades, COUNT(DISTINCT LTRIM(sku_key,'0')) AS produtos, "
                     "MIN(em) AS primeira, MAX(em) AS ultima FROM inv_scan WHERE dia=? GROUP BY por ORDER BY COUNT(*) DESC", (_hoje(),)).fetchall()]
                 filas = [dict(r) for r in c.execute("SELECT por, n, em FROM inv_scan_fila WHERE n > 0 AND em >= ?", (agora - 3600,)).fetchall()]
-                conferindo = int(c.execute("SELECT COUNT(DISTINCT LTRIM(sku_key,'0')) AS n FROM inv_scan WHERE dia=? AND bling IS NULL AND msg IS NULL",
-                                           (_hoje(),)).fetchone()["n"] or 0)
+                conferindo = int(c.execute("SELECT COUNT(DISTINCT LTRIM(sku_key,'0')) AS n FROM inv_scan WHERE dia>=? AND bling IS NULL AND msg IS NULL",
+                                           (_ini(c),)).fetchone()["n"] or 0)
             divs = []
             if gestor:
                 divs = [dict(r) for r in c.execute("SELECT id, sku, sku_key, nome, contado, contado1, bling, separados, contado_por, criado_em, decidido_por "
@@ -2269,7 +2288,7 @@ def registrar(bp):
             for r in rows + sem_etq:
                 for k in ("bling", "separados", "msg", "bate", "div_id", "rodada"):
                     r.pop(k, None)
-        resp = {"itens": rows, "hoje": {"n": int(hoje["n"] or 0), "skus": int(hoje["skus"] or 0)}, "andamento": and_, "totais": totais,
+        resp = {"itens": rows, "hoje": {"n": int(hoje["n"] or 0), "skus": int(hoje["skus"] or 0)}, "andamento": and_, "totais": totais, "inicio": ini_inv,
                 "sem_etiqueta": sem_etq, "gestor": gestor, "eu": _quem(), "agora": agora}
         if gestor:
             resp["divergentes"] = divs
@@ -2279,6 +2298,35 @@ def registrar(bp):
             resp["hoje"]["ok"] = sum(1 for t in totais if t.get("bate"))
             resp["hoje"]["nao"] = sum(1 for t in totais if t.get("bate") is False)
         return jsonify(resp)
+
+    @bp.post("/inventario/scanner/zerar")
+    @login_required
+    def inventario_scanner_zerar():
+        """Gestor: joga fora as contagens desse produto desde o início do inventário, pra recontar do zero (quando recontaram o
+        MESMO lugar e a soma ficou dobrada). As contagens ficam guardadas (descartado=1), só não somam mais."""
+        if not _gestor():
+            return jsonify({"error": "Só admin ou supervisor."}), 403
+        _tabelas()
+        sku = str((request.get_json(silent=True) or {}).get("sku") or "").strip()
+        if not sku:
+            return jsonify({"error": "Qual produto?"}), 400
+        kz, eu, agora = _kz(sku), _quem(), int(time.time())
+        with db_session() as c:
+            _tab_scan(c)
+            ini = _ini(c)
+            t = c.execute("SELECT COUNT(*) AS n, COALESCE(SUM(qtd),0) AS t FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?",
+                          (ini, kz)).fetchone()
+            c.execute("UPDATE inv_scan SET descartado=1 WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?", (ini, kz))
+            msg = f"Zerado por {eu} para recontar ({int(t['n'])} contagens, {float(t['t']):g} un. descartadas)."
+            c.execute("UPDATE inv_divergencia SET status='recontar', decidido_por=?, decidido_em=?, bling_msg=? WHERE LTRIM(sku_key,'0')=? AND status='aberta'",
+                      (eu, agora, msg, kz))
+            try:
+                g = _geral_aberto(c)
+                if g:
+                    c.execute("UPDATE inv_geral_sku SET status='contar_de_novo' WHERE geral_id=? AND LTRIM(sku_key,'0')=?", (int(g["id"]), kz))
+            except Exception:
+                pass
+        return jsonify({"ok": True, "msg": msg})
 
     @bp.post("/inventario/scanner/<int:sid>/etiquetado")
     @login_required
@@ -2320,8 +2368,8 @@ def registrar(bp):
         gestor = _gestor()
 
         def _resposta(c, row):
-            t = c.execute("SELECT COALESCE(SUM(qtd),0) AS t, COUNT(*) AS n FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=?",
-                          (row["dia"], _kz(row["sku_key"]))).fetchone()
+            t = c.execute("SELECT COALESCE(SUM(qtd),0) AS t, COUNT(*) AS n FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?",
+                          (_ini(c), _kz(row["sku_key"]))).fetchone()
             item = {"id": row["id"], "sku": row["sku"], "nome": row["nome"], "qtd": float(row["qtd"] or 0), "total": float(t["t"] or 0),
                     "contagens": int(t["n"] or 0), "por": row["por"], "em": int(row["em"] or 0)}
             return jsonify({"ok": True, "salvo": True, "conferindo": True, "item": item})
@@ -2351,7 +2399,7 @@ def registrar(bp):
                     pass
         try:
             with db_session() as c:
-                n_antes = int(c.execute("SELECT COUNT(*) AS n FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=?", (_hoje(), _kz(kk))).fetchone()["n"] or 0)
+                n_antes = int(c.execute("SELECT COUNT(*) AS n FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?", (_ini(c), _kz(kk))).fetchone()["n"] or 0)
                 sid = _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, separados, bate, div_id, msg, porta_palet, posicao, por, em, "
                               "rodada, sem_etq, uid) VALUES (?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,?,?,?,?,?,?,?)",
                            (_hoje(), sku, kk, nome, q, pp, p, eu, agora, n_antes + 1, sem_etq, uid))
@@ -2398,12 +2446,12 @@ def registrar(bp):
 
     def _conf_fantasma(kz, msg):
         with db_session() as c:
-            c.execute("UPDATE inv_scan SET msg=? WHERE dia=? AND LTRIM(sku_key,'0')=?", (msg, _hoje(), kz))
+            c.execute("UPDATE inv_scan SET msg=? WHERE dia>=? AND LTRIM(sku_key,'0')=?", (msg, _ini(c), kz))
 
     def _conf_um(kk):
         kz = _kz(kk)
         with db_session() as c:
-            u = c.execute("SELECT id, sku, nome, por FROM inv_scan WHERE dia=? AND LTRIM(sku_key,'0')=? ORDER BY id DESC LIMIT 1", (_hoje(), kz)).fetchone()
+            u = c.execute("SELECT id, sku, nome, por FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=? ORDER BY id DESC LIMIT 1", (_ini(c), kz)).fetchone()
             if not u:
                 return
             sku, nome, por, uid_ = u["sku"], u["nome"], u["por"], int(u["id"])
@@ -2424,8 +2472,8 @@ def registrar(bp):
             with db_session() as c:
                 sep = _separados(c, sku) if erro is None else 0
                 # marca como conferidas todas as contagens desse produto até a última (as que chegarem depois voltam pra fila)
-                c.execute("UPDATE inv_scan SET bling=?, separados=?, msg=? WHERE dia=? AND LTRIM(sku_key,'0')=? AND id<=?",
-                          (saldo, sep, erro, _hoje(), kz, uid_))
+                c.execute("UPDATE inv_scan SET bling=?, separados=?, msg=? WHERE dia>=? AND LTRIM(sku_key,'0')=? AND id<=?",
+                          (saldo, sep, erro, _ini(c), kz, uid_))
                 total, n, bate, did = _scan_conferir(c, kk, sku, nome, saldo, sep, erro, por, agora)
                 try:
                     g = _geral_aberto(c)
