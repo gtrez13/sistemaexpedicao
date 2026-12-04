@@ -2071,6 +2071,8 @@ def _forma_pagamento(id_fornecedor, xml=None, formas_pc=None):
 
 
 VIGIA_S = int(os.environ.get("RECEB_VIGIA_S", "180"))          # de quanto em quanto tempo procura a nota no Bling
+ROBO_RETRY_S = int(os.environ.get("RECEB_ROBO_RETRY_S", "600"))  # nota ainda não apareceu: o robô tenta manifestar/importar de novo a cada X s (SEFAZ demora a distribuir)
+_robo_retry = {}                                                   # nota_id -> última tentativa do robô pelo vigia
 ROBO_ENTRADA = lambda: os.environ.get("RECEB_ROBO_ENTRADA", "1") == "1"   # robô manifesta (Confirmo) e importa a nota
 _vigia = {"on": False}
 
@@ -2174,6 +2176,17 @@ def _vigia_loop():
             for r in rows:
                 nf, _ = _nf_bling(r["chave"])
                 if not nf:
+                    # ninguém importou ainda: em vez de só esperar alguém, o ROBÔ tenta de novo sozinho de tempos em tempos
+                    # (a nota pode ter sido distribuída pela SEFAZ depois da 1ª tentativa). Biel 04/12: "isso tem que ser automático".
+                    ag = _agora()
+                    if ROBO_ENTRADA() and ag - _robo_retry.get(r["id"], 0) >= ROBO_RETRY_S:
+                        _robo_retry[r["id"]] = ag
+                        with db_session() as c:
+                            pegou = c.execute("UPDATE receb_notas SET entrada_etapa='preparando', entrada_em=? WHERE id=? AND entrada_etapa='aguardando_nota' RETURNING id",
+                                              (str(ag), r["id"])).fetchone()
+                        if pegou:
+                            print(f"[ENTRADA] nota {r['id']}: robô tentando manifestar/importar de novo", flush=True)
+                            _disparar_entrada(r["id"], f"{r['entrada_por'] or 'automático'} (robô, nova tentativa)")
                     continue
                 with db_session() as c:       # pega para si (outro processo não dispara junto)
                     pegou = c.execute("UPDATE receb_notas SET entrada_etapa='preparando', entrada_em=? WHERE id=? AND entrada_etapa='aguardando_nota' RETURNING id",
@@ -2404,8 +2417,8 @@ def _job_entrada(nid, quem):
                 if err:
                     raise RuntimeError(f"BLING|Não consegui procurar a nota no Bling: {err}")
                 msg = (f"Esperando a NF {r['numero']} no Bling" + (f" (o robô não conseguiu: {res['robo_erro'][:160]})" if res.get("robo_erro") else "")
-                       + ". Manifeste (Confirmo a operação) e importe a nota no Bling, SEM lançar estoque nem contas. "
-                       f"O WMS confere a cada {max(1, VIGIA_S // 60)} min e continua sozinho.")
+                       + f". O robô tenta de novo sozinho a cada {max(1, ROBO_RETRY_S // 60)} min (a SEFAZ pode demorar a distribuir a nota); "
+                       f"se preferir, manifeste (Confirmo a operação) e importe no Bling SEM estoque nem contas: o WMS confere a cada {max(1, VIGIA_S // 60)} min e continua sozinho.")
                 _ent_log(nid, "nota no Bling", True, None, msg, por=quem)
                 _ent_estado(nid, "aguardando_nota", entrada_resumo=res, entrada_msg=msg[:500])
                 _vigia_ligar()
