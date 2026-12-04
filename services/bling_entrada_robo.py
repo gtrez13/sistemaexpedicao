@@ -180,20 +180,35 @@ def manifestar_e_importar(numero: str, chave: str = "", valor: float | None = No
                     busca = _campo_busca(page, numero); busca.fill(numero, timeout=20000); busca.press("Enter")
                     page.wait_for_timeout(2500); rpa.wait_no_overlay(page, 60000)
 
-                linhas = page.locator("tr", has=page.locator("select.notas-recebidas-select"))
-                alvo = None
-                for k in range(linhas.count()):
-                    tr = linhas.nth(k)
-                    txt = tr.inner_text(timeout=5000)
-                    cols = re.findall(r"\S+", txt)
-                    if numero not in cols:
-                        continue
-                    if valor is not None:
-                        v = f"{valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-                        if v not in txt:
+                def _achar_linha():
+                    """Linha da nota: número comparado só por dígitos sem zeros à esquerda ("000384", "384", "0.384" = 384);
+                    valor (se dado) confere no texto da linha; a chave de acesso também vale quando aparece."""
+                    linhas = page.locator("tr", has=page.locator("select.notas-recebidas-select"))
+                    alvo_num = _dig(numero).lstrip("0")
+                    v = f"{valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") if valor is not None else None
+                    for k in range(linhas.count()):
+                        tr = linhas.nth(k)
+                        txt = tr.inner_text(timeout=5000)
+                        cols = re.findall(r"\S+", txt)
+                        bate = (chave and _dig(chave) in _dig(txt)) or any(_dig(c).lstrip("0") == alvo_num for c in cols if _dig(c))
+                        if not bate:
                             continue
-                    alvo = tr
-                    break
+                        if v is not None and v not in txt and not (chave and _dig(chave) in _dig(txt)):
+                            continue
+                        return tr
+                    return None
+                alvo = _achar_linha()
+                if alvo is None:
+                    # a busca pode não filtrar por número nessa conta: limpa e varre a lista inteira (período padrão do Bling)
+                    passo("não achei pela busca; varrendo a lista sem filtro")
+                    try:
+                        busca.fill("", timeout=10000)
+                        busca.press("Enter")
+                        page.wait_for_timeout(2500)
+                        rpa.wait_no_overlay(page, 60000)
+                    except Exception:
+                        pass
+                    alvo = _achar_linha()
                 if alvo is None:
                     raise RoboErro(f"não achei a NF {numero} em Notas recebidas (foto: {_foto(page, f'{numero}_nao_achou')})")
                 sel = alvo.locator("select.notas-recebidas-select").first
