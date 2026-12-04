@@ -1969,6 +1969,9 @@ def registrar(bp):
         if not tem:
             c.execute("ALTER TABLE inv_scan ADD COLUMN descartado INTEGER")
         c.execute("""CREATE TABLE IF NOT EXISTS inv_scan_cod (codigo TEXT PRIMARY KEY, sku TEXT, nome TEXT, kit INTEGER, comps TEXT, em BIGINT)""")
+        c.execute(f"""CREATE TABLE IF NOT EXISTS inv_recontar (id {pk}, sku TEXT, sku_key TEXT, nome TEXT, status TEXT, motivo TEXT,
+            pedido_por TEXT, pedido_em BIGINT, por TEXT, comecou_em BIGINT, terminou_em BIGINT, antes DOUBLE PRECISION, depois DOUBLE PRECISION,
+            ids_antes TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS inv_scan_fila (por TEXT PRIMARY KEY, n INTEGER, em BIGINT)""")
 
     def _kit_bling(sku):
@@ -2327,6 +2330,165 @@ def registrar(bp):
             except Exception:
                 pass
         return jsonify({"ok": True, "msg": msg})
+
+    # ─────────────── RECONTAGEM (Biel 04/12: "um módulo dentro dessa tela pra mostrar as divergências pra recontarmos")
+    # Gestor manda produtos pra recontar (um a um ou "todos com diferença maior que N"). O galpão vê a lista (sem número do
+    # Bling), pega um, e a recontagem SUBSTITUI as contagens antigas daquele produto: ao começar, as antigas ficam de lado
+    # (descartado=2, dá pra voltar se desistir); tudo que bipar daquele produto soma (pode estar em vários lugares);
+    # "Terminei a recontagem" fecha e o WMS confere de novo com o Bling.
+    def _locais_sku(c, kk):
+        try:
+            _por_pos, por_sku = _skus_no_mapa(c)
+            ML, _ = _layout()
+            ks = por_sku.get(_key(kk)) or []
+            return [_rotulo(ML, a, b) if ML else f"{a}/{b}" for a, b in ks][:6]
+        except Exception:
+            return []
+
+    def _recont_item(c, r, gestor):
+        d = {"id": r["id"], "sku": r["sku"], "nome": r["nome"], "status": r["status"], "por": r["por"], "comecou_em": r["comecou_em"],
+             "terminou_em": r["terminou_em"], "pedido_em": r["pedido_em"], "locais": _locais_sku(c, r["sku_key"])}
+        if gestor:
+            d.update({"antes": r["antes"], "depois": r["depois"], "motivo": r["motivo"], "pedido_por": r["pedido_por"]})
+            u = c.execute("SELECT bling, separados, bate FROM inv_scan WHERE LTRIM(sku_key,'0')=? AND bling IS NOT NULL AND COALESCE(descartado,0)=0 "
+                          "ORDER BY id DESC LIMIT 1", (_kz(r["sku_key"]),)).fetchone()
+            if u:
+                d.update({"bling": u["bling"], "separados": u["separados"], "bate": bool(u["bate"])})
+        return d
+
+    @bp.get("/inventario/recontar")
+    @login_required
+    def recontar_listar():
+        _tabelas()
+        gestor = _gestor()
+        with db_session() as c:
+            _tab_scan(c)
+            rows = c.execute("SELECT * FROM inv_recontar WHERE status IN ('pendente','recontando') OR (status='feita' AND terminou_em >= ?) "
+                             "ORDER BY CASE status WHEN 'recontando' THEN 0 WHEN 'pendente' THEN 1 ELSE 2 END, pedido_em, id",
+                             (int(time.time()) - 2 * 86400,)).fetchall()
+            itens = [_recont_item(c, r, gestor) for r in rows]
+        if not gestor:
+            itens = [x for x in itens if x["status"] != "feita" or x["por"] == _quem()]
+        return jsonify({"itens": itens, "gestor": gestor, "eu": _quem()})
+
+    @bp.post("/inventario/recontar")
+    @login_required
+    def recontar_pedir():
+        """Gestor: {skus: [...]} ou {min_dif: N} (todos os divergentes com diferença >= N)."""
+        if not _gestor():
+            return jsonify({"error": "Só admin ou supervisor."}), 403
+        _tabelas()
+        d = request.get_json(silent=True) or {}
+        eu, agora = _quem(), int(time.time())
+        alvos = []
+        with db_session() as c:
+            _tab_scan(c)
+            ini = _ini(c)
+            if d.get("skus"):
+                for sku in d["skus"][:500]:
+                    sku = str(sku or "").strip()
+                    if sku:
+                        alvos.append((sku, _nome_sku(c, sku, _key(sku)), "pedido pelo gestor"))
+            elif d.get("min_dif") is not None:
+                try:
+                    md = float(d.get("min_dif"))
+                except (TypeError, ValueError):
+                    return jsonify({"error": "min_dif inválido"}), 400
+                for t in _scan_totais(c, True):
+                    if t.get("bate") is False and t.get("bling") is not None and abs(float(t["total"]) - float(t["bling"])) >= md:
+                        alvos.append((t["sku"], t["nome"], f"diferença {float(t['total']) - float(t['bling']):+g}"))
+            n = 0
+            for sku, nome, motivo in alvos:
+                kz = _kz(sku)
+                if c.execute("SELECT 1 FROM inv_recontar WHERE LTRIM(sku_key,'0')=? AND status IN ('pendente','recontando')", (kz,)).fetchone():
+                    continue
+                _ins(c, "INSERT INTO inv_recontar (sku, sku_key, nome, status, motivo, pedido_por, pedido_em) VALUES (?,?,?,?,?,?,?)",
+                     (sku, _key(sku), nome, "pendente", motivo, eu, agora))
+                n += 1
+        return jsonify({"ok": True, "novos": n, "pedidos": len(alvos)})
+
+    def _recont_get(c, rid):
+        r = c.execute("SELECT * FROM inv_recontar WHERE id=?", (rid,)).fetchone()
+        return dict(r) if r else None
+
+    @bp.post("/inventario/recontar/<int:rid>/comecar")
+    @login_required
+    def recontar_comecar(rid):
+        _tabelas()
+        eu, agora = _quem(), int(time.time())
+        with db_session() as c:
+            _tab_scan(c)
+            r = _recont_get(c, rid)
+            if not r or r["status"] not in ("pendente", "recontando"):
+                return jsonify({"error": "Essa recontagem não está mais na lista."}), 404
+            if r["status"] == "recontando" and r["por"] != eu:
+                return jsonify({"error": f"{r['por']} já está recontando esse produto."}), 409
+            if r["status"] == "pendente":
+                ini, kz = _ini(c), _kz(r["sku_key"])
+                ant = c.execute("SELECT id, qtd FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?", (ini, kz)).fetchall()
+                ids = [int(x["id"]) for x in ant]
+                tot = sum(float(x["qtd"] or 0) for x in ant)
+                if ids:
+                    c.execute(f"UPDATE inv_scan SET descartado=2 WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
+                c.execute("UPDATE inv_recontar SET status='recontando', por=?, comecou_em=?, antes=?, ids_antes=? WHERE id=?",
+                          (eu, agora, tot, ",".join(map(str, ids)), rid))
+            r = _recont_get(c, rid)
+            item = _recont_item(c, r, _gestor())
+        return jsonify({"ok": True, "item": item})
+
+    @bp.post("/inventario/recontar/<int:rid>/desistir")
+    @login_required
+    def recontar_desistir(rid):
+        """Volta as contagens antigas e devolve o produto pra lista (ou tira da lista, se o gestor cancelar)."""
+        _tabelas()
+        eu = _quem()
+        cancelar = bool((request.get_json(silent=True) or {}).get("cancelar"))
+        with db_session() as c:
+            _tab_scan(c)
+            r = _recont_get(c, rid)
+            if not r or r["status"] not in ("pendente", "recontando"):
+                return jsonify({"error": "Essa recontagem não está mais na lista."}), 404
+            if r["status"] == "recontando" and r["por"] != eu and not _gestor():
+                return jsonify({"error": "Só quem está recontando (ou o gestor) pode desistir."}), 403
+            if cancelar and not _gestor():
+                return jsonify({"error": "Só o gestor tira da lista."}), 403
+            if r["status"] == "recontando":
+                kz = _kz(r["sku_key"])
+                c.execute("UPDATE inv_scan SET descartado=1 WHERE LTRIM(sku_key,'0')=? AND COALESCE(descartado,0)=0 AND em >= ?",
+                          (kz, int(r["comecou_em"] or 0)))          # o que bipou na recontagem que desistiu não vale
+                ids = [int(x) for x in str(r["ids_antes"] or "").split(",") if x.strip().isdigit()]
+                if ids:
+                    c.execute(f"UPDATE inv_scan SET descartado=0 WHERE descartado=2 AND id IN ({','.join('?' * len(ids))})", tuple(ids))
+            c.execute("UPDATE inv_recontar SET status=?, por=NULL, comecou_em=NULL, ids_antes=NULL, antes=NULL WHERE id=?",
+                      ("cancelada" if cancelar else "pendente", rid))
+            kk = r["sku_key"]
+        _conf_enfileirar(kk)
+        return jsonify({"ok": True})
+
+    @bp.post("/inventario/recontar/<int:rid>/terminar")
+    @login_required
+    def recontar_terminar(rid):
+        _tabelas()
+        eu, agora = _quem(), int(time.time())
+        with db_session() as c:
+            _tab_scan(c)
+            r = _recont_get(c, rid)
+            if not r or r["status"] != "recontando":
+                return jsonify({"error": "Essa recontagem não está aberta."}), 404
+            if r["por"] != eu and not _gestor():
+                return jsonify({"error": f"Quem está recontando é {r['por']}."}), 403
+            kz = _kz(r["sku_key"])
+            t = c.execute("SELECT COALESCE(SUM(qtd),0) AS t, COUNT(*) AS n FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?",
+                          (_ini(c), kz)).fetchone()
+            depois = float(t["t"] or 0)
+            if int(t["n"] or 0) == 0:
+                # recontou e não achou nada: registra o zero pra conferência acontecer
+                _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, por, em, rodada, sem_etq, uid) VALUES (?,?,?,?,0,?,?,1,0,?)",
+                     (_hoje(), r["sku"], r["sku_key"], r["nome"], eu, agora, f"recont-{rid}-zero"))
+            c.execute("UPDATE inv_recontar SET status='feita', terminou_em=?, depois=? WHERE id=?", (agora, depois, rid))
+            kk = r["sku_key"]
+        _conf_enfileirar(kk)
+        return jsonify({"ok": True, "depois": depois})
 
     @bp.post("/inventario/scanner/<int:sid>/etiquetado")
     @login_required
