@@ -698,6 +698,40 @@ def investigar(sku, divergencia_id=None):
                                 f"{(x.get('em') or '')[:10]} {x.get('usuario') or ''} saldo {float(x.get('saldo_anterior') or 0):g} -> "
                                 f"{float(x.get('balanco') or x.get('qtd') or 0):g} ({_efeito(x):+g})"
                                 for x in bal[:8]) + (" …" if len(bal) > 8 else "") + ". Se algum desses foi feito com o número errado, é daí a diferença."})
+        # Bling NEGATIVO: refaz o saldo lançamento por lançamento desde o último balanço. Se ficou abaixo de zero e saiu venda
+        # mesmo assim, o galpão tinha produto que o Bling não tinha -> o Bling ficou abaixo do real (pista de sobra).
+        # (Seladora 04/12: Bling -2 em 30/10 com pedido 61231 e nenhum balanço depois = a sobra de +2 da contagem.)
+        try:
+            asc = sorted([x for x in lanc if x.get("em")], key=lambda x: str(x["em"]))
+            ult_b = max((i for i, x in enumerate(asc) if (x.get("es") or "").upper() == "B"), default=None)
+
+            def _quando_chegou(x):
+                # entrada por NF: a mercadoria existia desde a data da nota, mesmo que a entrada tenha sido lançada dias depois
+                em = str(x["em"])[:19]
+                if (x.get("entrada") or 0) > 0:
+                    m = re.search(r"Data:\s*(\d{2})/(\d{2})/(\d{4})\s+(\d{2}):(\d{2})", (x.get("origem") or {}).get("titulo") or "")
+                    if m:
+                        d = f"{m.group(3)}-{m.group(2)}-{m.group(1)}T{m.group(4)}:{m.group(5)}:00"
+                        if d < em:
+                            return d
+                return em
+            if ult_b is not None:
+                sald = float(asc[ult_b].get("balanco") or asc[ult_b].get("qtd") or 0)
+                minimo, quando = sald, None
+                for x in sorted([y for y in asc[ult_b + 1:] if (y.get("es") or "").upper() != "B"], key=_quando_chegou):
+                    sald += float(x.get("entrada") or 0) - float(x.get("saida") or 0)
+                    if sald < minimo - 1e-9:
+                        minimo, quando = sald, x
+                fontes["saldo_refeito"] = {"desde_balanco": str(asc[ult_b]["em"])[:10], "refeito": sald, "bling_na_contagem": bling_local, "minimo": minimo}
+                if minimo < 0 and quando is not None and abs(sald - bling_agora) < 0.5:
+                    o = quando.get("origem") or {}
+                    achados.append({"tipo": "BLING_NEGATIVO", "qtd": -minimo, "grave": False,
+                                    "texto": f"Refazendo o saldo desde o último balanço ({str(asc[ult_b]['em'])[:10]}), o Bling chegou a {minimo:g} em "
+                                             f"{str(quando.get('em'))[:10]} ({o.get('tipo') or ''} {o.get('numero') or ''}). Se essa saída aconteceu de verdade, o galpão "
+                                             f"tinha pelo menos {-minimo:g} a mais do que o Bling desde então (entrada que nunca foi lançada ou balanço que tirou demais)."})
+        except Exception as e:
+            avisos.append(f"saldo refeito: {type(e).__name__}: {e}"[:120])
+
         # venda sem baixa: pedido expedido pelo WMS cujo número NO BLING (PV) não aparece como origem de saída nos lançamentos.
         # (Biel 04/12: o Bling mostra o nº do pedido dele — 61231 —, não o ID do ML; pedido sem PV no WMS não dá pra conferir.)
         lanc_ini = min((datetime.fromisoformat(x["em"]) for x in lanc if x.get("em") and "T" in str(x["em"])), default=None)
@@ -787,7 +821,17 @@ def investigar(sku, divergencia_id=None):
     with db_session() as c:
         ent = _wms_entradas(c, sku, int(desde.timestamp()))
     fontes["wms_entradas"] = ent
-    dev_sem_nf = [d for d in ent["devolucoes"] if d["sem_nf"] and str(d.get("status") or "") not in ("cancelada",)]
+    # Biel 04/12 (Seladora): status 'armazem_ml' = a devolução foi pro armazém do ML (FULL), NÃO pro galpão; 'esperada' ainda
+    # não chegou; 'assistencia' saiu pra assistência; volta_estoque=0 não volta pra prateleira. Só conta o que está no galpão.
+    def _na_prateleira(d):
+        st = str(d.get("status") or "")
+        if st in ("cancelada", "esperada", "armazem_ml", "assistencia"):
+            return False
+        return d.get("volta_estoque") in (None, 1, True, "1")
+    dev_sem_nf = [d for d in ent["devolucoes"] if d["sem_nf"] and _na_prateleira(d)]
+    dev_full = [d for d in ent["devolucoes"] if str(d.get("status") or "") == "armazem_ml"]
+    if dev_full:
+        fontes["devolucoes_no_full"] = dev_full
     if dev_sem_nf:
         q = sum(d["qtd"] for d in dev_sem_nf)
         achados.append({"tipo": "DEVOLUCAO_SEM_NF", "qtd": q, "grave": True,
@@ -825,7 +869,7 @@ def investigar(sku, divergencia_id=None):
     # Biel 04/12: "o Bling está sempre errado no Full do Meli" — o FULL do Bling não explica a diferença do galpão (Local).
     # Principal = a causa da diferença do galpão; o Full (Bling x estoque real no ML) vai pro fim, como bloco separado.
     LOCAL = CAUSAS_CONCRETAS | {"SEM_EXPLICACAO"}
-    ORDEM_FIM = {"BALANCO": -1, "BAIXA_DUPLICADA_SUSPEITA": 0, "LOTES_X_SALDO": 1, "KIT": 2, "FULL_ML": 3, "FULL_NEGATIVO": 4}
+    ORDEM_FIM = {"BLING_NEGATIVO": -2, "BALANCO": -1, "BAIXA_DUPLICADA_SUSPEITA": 0, "LOTES_X_SALDO": 1, "KIT": 2, "FULL_ML": 3, "FULL_NEGATIVO": 4}
     achados.sort(key=lambda a: (0, -abs(float(a.get("qtd") or 0))) if a["tipo"] in CAUSAS_CONCRETAS
                  else (1, 0) if a["tipo"] == "SEM_EXPLICACAO" else (2, ORDEM_FIM.get(a["tipo"], 0)))
     if full_neg and real_full is not None:
