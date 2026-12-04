@@ -166,7 +166,8 @@ def _worker():
             if AUTOFILA:
                 _enfileirar_divergencias_abertas()
             with db_session() as c:
-                r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY criado_em LIMIT 1").fetchone()
+                # pedido na tela (botão Investigar) passa na frente da rodada em lote
+                r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY CASE WHEN pedido_por='LOTE' THEN 1 ELSE 0 END, criado_em, id LIMIT 1").fetchone()
                 if r:
                     c.execute("UPDATE inv_laudo SET status='rodando', comecou_em=? WHERE id=?", (_agora(), r["id"]))
                 # investigação travada há mais de 20 min (processo morreu): volta para a fila uma vez
@@ -275,7 +276,7 @@ def _auto_resolver(l, laudo):
 def _rodar(l):
     _rodando.update({"id": l["id"], "sku": l["sku"], "desde": _agora()})
     try:
-        laudo = investigar(l["sku"], l.get("divergencia_id"))
+        laudo = investigar(l["sku"], l.get("divergencia_id"), leve=(l.get("pedido_por") == "LOTE"))
         auto = _auto_resolver(l, laudo)
         if auto:
             laudo["auto"] = auto
@@ -500,8 +501,9 @@ def _ml():
         return None
 
 
-def _ml_full(ml, sku, desde):
-    """Anúncios do SKU, estoque no Full e operações do Full (60 d por consulta)."""
+def _ml_full(ml, sku, desde, operacoes=True):
+    """Anúncios do SKU, estoque no Full e operações do Full (60 d por consulta). operacoes=False: só o estoque real
+    (rodada em lote — as operações estouram a cota do ML: 429 over quota)."""
     out = {"anuncios": [], "full": {}, "operacoes": [], "erro": None}
     if not ml:
         out["erro"] = "ML não configurado"
@@ -527,7 +529,7 @@ def _ml_full(ml, sku, desde):
             j = st.json() or {}
             out["full"][inv] = {"total": j.get("total"), "disponivel": j.get("available_quantity"), "indisponivel": j.get("not_available_quantity")}
         t0, hoje = desde, datetime.now(BRT)
-        while t0.date() < hoje.date():
+        while operacoes and t0.date() < hoje.date():
             t1 = min(t0 + timedelta(days=59), hoje)
             if t1.date() <= t0.date():
                 break
@@ -622,7 +624,7 @@ def _wms_entradas(c, sku, desde_ts):
 
 
 # ─────────────────────────── a investigação ───────────────────────────
-def investigar(sku, divergencia_id=None):
+def investigar(sku, divergencia_id=None, leve=False):
     desde = datetime.now(BRT) - timedelta(days=DIAS)
     bs = _bling()
     deps = _depositos(bs)
@@ -794,7 +796,7 @@ def investigar(sku, divergencia_id=None):
 
     # 5) ML / Full
     try:
-        mlf = _ml_full(_ml(), sku, desde)
+        mlf = _ml_full(_ml(), sku, desde, operacoes=not leve)
         fontes["ml"] = {"anuncios": mlf["anuncios"], "full": mlf["full"], "operacoes_n": len(mlf["operacoes"]), "erro": mlf.get("erro")}
         if mlf.get("erro"):
             avisos.append(mlf["erro"])
@@ -1123,5 +1125,84 @@ if __name__ == "__main__":                                 # python investigar_r
         j = json.loads(r["laudo"]) if r and r["laudo"] else {}
         j.pop("fontes", None)
         print(json.dumps({"status": r["status"] if r else None, "erro": r["erro"] if r else None, **j}, ensure_ascii=False, indent=1, default=str))
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--todas":
+        # Biel 04/12: "põe pra rodar todos os produtos". Enfileira um laudo para cada divergência aberta (o worker do WMS roda um
+        # atrás do outro, cada um num processo separado). Em lote: sem histórico de operações do Full (cota do ML).
+        sys.path.insert(0, BASE_DIR)
+        _tabelas()
+        n = pulou = 0
+        with db_session() as c:
+            for r in c.execute("SELECT id, sku, nome FROM inv_divergencia WHERE status='aberta' ORDER BY ABS(contado - COALESCE(bling, contado))").fetchall():
+                if c.execute("SELECT 1 FROM inv_laudo WHERE divergencia_id=? AND status IN ('fila','rodando')", (r["id"],)).fetchone():
+                    pulou += 1
+                    continue
+                _ins(c, "INSERT INTO inv_laudo (divergencia_id, sku, sku_key, nome, status, pedido_por, criado_em) VALUES (?,?,?,?,?,?,?)",
+                     (r["id"], r["sku"], _key(r["sku"]), r["nome"], "fila", "LOTE", _agora()))
+                n += 1
+        print(f"[INVESTIGA] {n} divergência(s) na fila ({pulou} já estavam). O WMS roda uma atrás da outra (~1 a 2 min cada).", flush=True)
+        print(f"            Ver o andamento / a lista: venv/bin/python investigar_routes.py --relatorio", flush=True)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--relatorio":
+        sys.path.insert(0, BASE_DIR)
+        _tabelas()
+        import csv
+        with db_session() as c:
+            st = {r["status"]: int(r["n"]) for r in c.execute(
+                "SELECT status, COUNT(*) AS n FROM inv_laudo WHERE pedido_por='LOTE' GROUP BY status").fetchall()}
+            rows = c.execute("""SELECT d.id, d.sku, d.nome, d.contado, d.separados, d.bling, d.contado_por, l.status AS lst, l.resumo, l.laudo, l.erro
+                                  FROM inv_divergencia d
+                                  LEFT JOIN inv_laudo l ON l.id = (SELECT MAX(id) FROM inv_laudo x WHERE x.divergencia_id = d.id)
+                                 WHERE d.status='aberta' ORDER BY d.id""").fetchall()
+        grupos = {"sem_explicacao": [], "bate_pista": [], "explicado": [], "sem_laudo": []}
+        linhas = []
+        for r in rows:
+            j = {}
+            try:
+                j = json.loads(r["laudo"]) if r["laudo"] else {}
+            except Exception:
+                pass
+            ach = j.get("achados") or []
+            sem = next((a for a in ach if a.get("tipo") == "SEM_EXPLICACAO"), None)
+            if r["lst"] != "pronto":
+                g = "sem_laudo"
+            elif sem and sem.get("bate_pista"):
+                g = "bate_pista"
+            elif sem:
+                g = "sem_explicacao"
+            else:
+                g = "explicado"
+            dif = j.get("dif")
+            causas = "; ".join(f"{a['tipo']} {float(a.get('qtd') or 0):+g}" for a in ach if a.get("tipo") in CAUSAS_CONCRETAS)
+            pistas = "; ".join(f"{a['tipo']} {float(a.get('qtd') or 0):+g}" for a in ach if a.get("tipo") in ("BLING_NEGATIVO", "BALANCO", "BAIXA_DUPLICADA_SUSPEITA"))
+            linha = {"grupo": g, "divergencia": r["id"], "sku": r["sku"], "produto": (r["nome"] or "")[:80], "contado": r["contado"],
+                     "separados": r["separados"] or 0, "bling_na_contagem": r["bling"], "diferenca": dif,
+                     "explicado": j.get("explicado"), "sem_explicacao": float(sem.get("qtd") or 0) if sem else 0,
+                     "causas_achadas": causas, "pistas": pistas, "contou": r["contado_por"] or "",
+                     "situacao_laudo": r["lst"] or "sem laudo", "erro": (r["erro"] or "")[:150],
+                     "sugestao": " | ".join(j.get("sugestao") or [])[:400]}
+            grupos[g].append(linha)
+            linhas.append(linha)
+        pasta = os.path.join(BASE_DIR, "downloads", "investigar")
+        os.makedirs(pasta, exist_ok=True)
+        arq = os.path.join(pasta, f"relatorio_divergencias_{datetime.now(BRT).strftime('%Y%m%d_%H%M')}.csv")
+        ordem = {"sem_explicacao": 0, "bate_pista": 1, "explicado": 2, "sem_laudo": 3}
+        linhas.sort(key=lambda x: (ordem[x["grupo"]], -abs(float(x["sem_explicacao"] or 0))))
+        def _br(v):                                       # Excel em português: vírgula decimal
+            return f"{v:g}".replace(".", ",") if isinstance(v, (int, float)) and not isinstance(v, bool) else v
+        with open(arq, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=list(linhas[0].keys()) if linhas else ["grupo"], delimiter=";")
+            w.writeheader()
+            for x in linhas:
+                w.writerow({k: _br(v) for k, v in x.items()})
+        print(f"Rodada em lote: {st.get('fila', 0)} na fila, {st.get('rodando', 0)} rodando, {st.get('pronto', 0)} prontos, {st.get('erro', 0)} com erro.")
+        print(f"Divergências abertas: {len(rows)}  |  SEM EXPLICAÇÃO: {len(grupos['sem_explicacao'])}  |  bate com pista: {len(grupos['bate_pista'])}"
+              f"  |  explicadas: {len(grupos['explicado'])}  |  sem laudo ainda: {len(grupos['sem_laudo'])}")
+        print("")
+        print("SEM EXPLICAÇÃO (maior diferença primeiro):")
+        print(f"{'div':>5}  {'sku':<16} {'contado':>7} {'bling':>6} {'dif':>6} {'s/expl':>6}  produto")
+        for x in sorted(grupos["sem_explicacao"], key=lambda x: -abs(float(x["sem_explicacao"] or 0))):
+            print(f"{x['divergencia']:>5}  {str(x['sku'])[:16]:<16} {float(x['contado'] or 0):>7g} {float(x['bling_na_contagem'] or 0):>6g} "
+                  f"{float(x['diferenca'] or 0):>+6g} {float(x['sem_explicacao'] or 0):>+6g}  {x['produto'][:60]}")
+        print("")
+        print(f"Planilha completa (abre no Excel): {arq}")
     else:
         print(__doc__)
