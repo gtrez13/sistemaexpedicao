@@ -234,6 +234,10 @@ def _auto_resolver(l, laudo):
     causas = [a for a in laudo["achados"] if a["tipo"] in CAUSAS_CONCRETAS]
     if not causas or any(a["tipo"] == "SEM_EXPLICACAO" for a in laudo["achados"]):
         return None
+    # Biel 04/12: causa que se corrige NA ORIGEM (NF de devolução, entrada do recebimento, 'Achei', saída do pedido) o robô
+    # não ajusta sozinho — se alguém corrigir pela origem depois, o Bling contaria duas vezes. Fica pro admin.
+    if any(a["tipo"] in ("DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO", "VENDA_SEM_BAIXA") for a in causas):
+        return None
     if (os.environ.get("INV_BLING_ESCREVER", "1") or "1").lower() in ("0", "false", "nao", "não", "off"):
         return None
     try:
