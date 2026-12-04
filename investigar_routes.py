@@ -244,13 +244,15 @@ def _auto_resolver(l, laudo):
             if not v:
                 return None
             v = dict(v)
-        alvo = float(v["contado"] or 0)
         dep = NA._deposito()
         pid = NA._produto_id(bs, v["sku"])
         antes = NA._saldo_no_deposito(bs, pid, dep)
+        alvo = antes + dif                     # corrige pelo erro da contagem; o que entrou/saiu depois continua valendo
+        if alvo < 0:
+            return None
         motivo = "; ".join(f"{a['tipo']} {a['qtd']:+g}" for a in causas)
         corpo = {"produto": {"id": pid}, "deposito": {"id": int(dep)}, "operacao": "B", "quantidade": alvo,
-                 "observacoes": f"WMS robô investigador: contado {alvo:g}, Bling {antes:g}; causa: {motivo}"[:250]}
+                 "observacoes": f"WMS robô investigador: erro da contagem {dif:+g}; Bling {antes:g} -> {alvo:g}; causa: {motivo}"[:250]}
         w = NA._bling_req(bs._post, "/estoques", json=corpo)
         if w.status_code not in (200, 201):
             return {"ok": False, "msg": f"Bling recusou o balanço automático: HTTP {w.status_code} {w.text[:160]}"}
@@ -575,10 +577,12 @@ def investigar(sku, divergencia_id=None):
             div = dict(r) if r else None
     contado = float(div["contado"] or 0) if div else None
     separados = float(div["separados"] or 0) if div else 0.0
-    bling_local = saldos.get(local, 0.0)
+    bling_agora = saldos.get(local, 0.0)
+    # Biel 04/12: a diferença é a da HORA DA CONTAGEM (venda feita depois não é erro de estoque)
+    bling_local = float(div["bling"]) if div and div.get("bling") is not None else bling_agora
     dif = (contado + separados - bling_local) if contado is not None else None     # >0 tem mais no galpão; <0 falta no galpão
     fontes["saldos"] = {deps.get(k, k): v for k, v in saldos.items()}
-    fontes["contagem"] = {"contado": contado, "separados": separados, "bling_local": bling_local, "dif": dif}
+    fontes["contagem"] = {"contado": contado, "separados": separados, "bling_na_contagem": bling_local, "bling_agora": bling_agora, "dif": dif}
 
     # 1) Full negativo
     full_neg = {deps.get(k, k): v for k, v in saldos.items() if k != local and re.search(r"full|fulfil|amazon|b2w", deps.get(k, ""), re.I) and v < 0}
@@ -595,9 +599,9 @@ def investigar(sku, divergencia_id=None):
     if lotes:
         soma = sum(float(x.get("saldo") or 0) for x in lotes)
         fontes["lotes"] = lotes
-        if abs(soma - bling_local) > 0.5:
-            achados.append({"tipo": "LOTES_X_SALDO", "qtd": soma - bling_local, "grave": False,
-                            "texto": f"Soma dos lotes no Bling = {soma:g}, saldo do depósito Local = {bling_local:g}: as saídas estão baixando o "
+        if abs(soma - bling_agora) > 0.5:
+            achados.append({"tipo": "LOTES_X_SALDO", "qtd": soma - bling_agora, "grave": False,
+                            "texto": f"Soma dos lotes no Bling = {soma:g}, saldo do depósito Local = {bling_agora:g}: as saídas estão baixando o "
                                      "depósito sem baixar o lote (lotes " + ", ".join(str(x.get("lote")) for x in lotes) + ")."})
 
     # 3) kits
@@ -714,7 +718,7 @@ def investigar(sku, divergencia_id=None):
     if dif is None:
         resumo = f"{len(achados)} achado(s)" + (f"; principal: {graves[0]['tipo']}" if graves else "")
     else:
-        resumo = (f"Diferença {dif:+g} (contado {contado:g}+{separados:g} x Bling {bling_local:g}); explicado {explicado:+g}"
+        resumo = (f"Diferença {dif:+g} (contado {contado:g}+{separados:g} x Bling {bling_local:g} na hora da contagem); explicado {explicado:+g}"
                   + (f"; principal: {graves[0]['tipo']}" if graves else "") + (f"; {len(avisos)} aviso(s)" if avisos else ""))
     return {"sku": sku, "nome": nome, "produto_id": pid, "dias": DIAS, "em": datetime.now(BRT).isoformat(),
             "dif": dif, "explicado": explicado if dif is not None else None, "resumo": resumo,

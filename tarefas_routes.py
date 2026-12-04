@@ -1644,6 +1644,9 @@ def registrar(bp):
             saldo, _, erro = _saldo_bling(v["sku"])
             if erro:
                 return jsonify({"error": f"Não li o Bling: {erro}"}), 502
+            if v.get("bling") is not None:
+                # Biel 04/12: o Bling da HORA DA CONTAGEM não pode ser trocado pelo de agora (já saiu venda depois)
+                return jsonify({"ok": True, "status": "aberta", "bling": v["bling"], "bling_agora": saldo})
             with db_session() as c:
                 if abs(float(v["contado"] or 0) - saldo) < 1e-6:
                     c.execute("UPDATE inv_divergencia SET status='resolvida', bling=?, decidido_por=?, decidido_em=?, bling_msg=? WHERE id=?",
@@ -1669,6 +1672,58 @@ def registrar(bp):
                             str(d.get("para") or ""), eu, agora, _fim_do_dia_ts(), json.dumps(ref)))
                 c.execute("UPDATE inv_divergencia SET status='recontar', decidido_por=?, decidido_em=? WHERE id=?", (eu, agora, did))
             return jsonify({"ok": True, "status": "recontar", "tarefa_id": tid})
+        if acao in ("previa_ajuste", "ajustar"):
+            # Biel 04/12: "saiu venda ontem/hoje, mas a contagem é do dia 03 de manhã". Pôr o número contado no Bling apagaria
+            # as vendas feitas depois da contagem. O certo é corrigir pelo ERRO que a contagem achou:
+            #   erro = contado (+ separados, se o Bling ainda não baixou) - Bling NA HORA DA CONTAGEM
+            #   fica = Bling AGORA + erro      (tudo que entrou/saiu depois da contagem continua valendo)
+            if v.get("bling") is None:
+                return jsonify({"error": "Essa divergência não guardou o Bling da hora da contagem. Use Recontar."}), 409
+            com_sep = bool(d.get("com_sep"))
+            sep = float(v.get("separados") or 0) if com_sep else 0.0
+            erro_cont = float(v["contado"] or 0) + sep - float(v["bling"])
+            with db_session() as c:
+                r = c.execute("SELECT MAX(em) AS em FROM inv_scan WHERE LTRIM(sku_key,'0')=? AND bling IS NOT NULL", (_kz(v["sku_key"]),)).fetchone()
+                contado_em = int((r["em"] if r and r["em"] else None) or v.get("criado_em") or 0)
+            if _env("INV_BLING_ESCREVER", "1") in ("0", "false", "nao", "não", "off") and acao == "ajustar":
+                return jsonify({"error": "Escrever no Bling está desligado (INV_BLING_ESCREVER=0)."}), 409
+            try:
+                NA, bs = _bling()
+                dep = NA._deposito()
+                pid = NA._produto_id(bs, v["sku"])
+                antes = NA._saldo_no_deposito(bs, pid, dep)
+            except Exception as e:
+                return jsonify({"error": f"Não li o Bling: {type(e).__name__}: {e}"[:300]}), 502
+            fica = antes + erro_cont
+            info = {"bling_contagem": float(v["bling"]), "contado": float(v["contado"] or 0), "separados": sep, "erro": erro_cont,
+                    "bling_agora": antes, "mexeu_depois": antes - float(v["bling"]), "fica": fica, "contado_em": contado_em}
+            if fica < 0:
+                return jsonify({"error": f"Ficaria negativo ({fica:g}): o Bling agora tem {antes:g} e a contagem achou {erro_cont:+g}. Reconte esse produto.", **info}), 409
+            if acao == "previa_ajuste":
+                return jsonify({"ok": True, **info})
+            corpo = {"produto": {"id": pid}, "deposito": {"id": int(dep)}, "operacao": "B", "quantidade": fica,
+                     "observacoes": (f"WMS inventário: contado {info['contado']:g}{' + sep ' + format(sep, 'g') if sep else ''} vs Bling "
+                                     f"{info['bling_contagem']:g} na contagem (erro {erro_cont:+g}); Bling agora {antes:g} -> {fica:g}; por {eu}.")[:250]}
+            try:
+                w = NA._bling_req(bs._post, "/estoques", json=corpo)
+                if w.status_code not in (200, 201):
+                    msg = f"Bling recusou o balanço: HTTP {w.status_code} {w.text[:200]}"
+                    if "lote" in w.text.lower():
+                        msg += " (produto com controle de lote: ajuste esse no Bling, lote por lote)"
+                    with db_session() as c:
+                        c.execute("UPDATE inv_divergencia SET bling_msg=? WHERE id=?", (msg[:400], did))
+                    return jsonify({"error": msg}), 502
+                depois = NA._saldo_no_deposito(bs, pid, dep)
+            except Exception as e:
+                return jsonify({"error": f"{type(e).__name__}: {e}"[:300]}), 502
+            ok = abs(depois - fica) < 1e-6
+            msg = f"Erro da contagem {erro_cont:+g}: Bling {antes:g} -> {depois:g} (já contando o que entrou/saiu depois da contagem)."
+            with db_session() as c:
+                c.execute("UPDATE inv_divergencia SET status=?, valor=?, decidido_por=?, decidido_em=?, bling_msg=? WHERE id=?",
+                          ("substituida" if ok else "aberta", fica, eu, agora, msg if ok else msg + " Não ficou no valor pedido: confira no Bling.", did))
+            if not ok:
+                return jsonify({"error": msg + " Não ficou no valor pedido: confira no Bling."}), 502
+            return jsonify({"ok": True, "status": "substituida", "msg": msg, **info})
         if acao == "substituir":
             try:
                 valor = float(d.get("valor"))
