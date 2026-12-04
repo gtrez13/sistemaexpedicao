@@ -2345,6 +2345,39 @@ def registrar(bp):
         except Exception:
             return []
 
+    def _locais_fn(c):
+        """Uma leitura do mapa pra muitos produtos (a tela de recontagem lista centenas)."""
+        try:
+            _por_pos, por_sku = _skus_no_mapa(c)
+            ML, _ = _layout()
+        except Exception:
+            return lambda kk: []
+        def f(kk):
+            ks = por_sku.get(_key(kk)) or []
+            try:
+                return [_rotulo(ML, a, b) if ML else f"{a}/{b}" for a, b in ks][:6]
+            except Exception:
+                return []
+        return f
+
+    def _recont_comecar(c, rid, eu, agora):
+        """-> (None, erro, http) ou (linha, None, 200)."""
+        r = _recont_get(c, rid)
+        if not r or r["status"] not in ("pendente", "recontando"):
+            return None, "Essa recontagem não está mais na lista.", 404
+        if r["status"] == "recontando" and r["por"] != eu:
+            return None, f"{r['por']} já está recontando esse produto.", 409
+        if r["status"] == "pendente":
+            ini, kz = _ini(c), _kz(r["sku_key"])
+            ant = c.execute("SELECT id, qtd FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?", (ini, kz)).fetchall()
+            ids = [int(x["id"]) for x in ant]
+            tot = sum(float(x["qtd"] or 0) for x in ant)
+            if ids:
+                c.execute(f"UPDATE inv_scan SET descartado=2 WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
+            c.execute("UPDATE inv_recontar SET status='recontando', por=?, comecou_em=?, antes=?, ids_antes=? WHERE id=?",
+                      (eu, agora, tot, ",".join(map(str, ids)), rid))
+        return _recont_get(c, rid), None, 200
+
     def _recont_item(c, r, gestor):
         d = {"id": r["id"], "sku": r["sku"], "nome": r["nome"], "status": r["status"], "por": r["por"], "comecou_em": r["comecou_em"],
              "terminou_em": r["terminou_em"], "pedido_em": r["pedido_em"], "locais": _locais_sku(c, r["sku_key"])}
@@ -2418,22 +2451,90 @@ def registrar(bp):
         eu, agora = _quem(), int(time.time())
         with db_session() as c:
             _tab_scan(c)
-            r = _recont_get(c, rid)
-            if not r or r["status"] not in ("pendente", "recontando"):
-                return jsonify({"error": "Essa recontagem não está mais na lista."}), 404
-            if r["status"] == "recontando" and r["por"] != eu:
-                return jsonify({"error": f"{r['por']} já está recontando esse produto."}), 409
-            if r["status"] == "pendente":
-                ini, kz = _ini(c), _kz(r["sku_key"])
-                ant = c.execute("SELECT id, qtd FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?", (ini, kz)).fetchall()
-                ids = [int(x["id"]) for x in ant]
-                tot = sum(float(x["qtd"] or 0) for x in ant)
-                if ids:
-                    c.execute(f"UPDATE inv_scan SET descartado=2 WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
-                c.execute("UPDATE inv_recontar SET status='recontando', por=?, comecou_em=?, antes=?, ids_antes=? WHERE id=?",
-                          (eu, agora, tot, ",".join(map(str, ids)), rid))
-            r = _recont_get(c, rid)
+            r, erro, st = _recont_comecar(c, rid, eu, agora)
+            if erro:
+                return jsonify({"error": erro}), st
             item = _recont_item(c, r, _gestor())
+        return jsonify({"ok": True, "item": item})
+
+    # ─────────────── TELA "Recontar divergentes" (Biel 04/12: "tipo uma outra tela, dentro dessa, que só vai divergentes")
+    # A lista é AUTOMÁTICA: toda divergência aberta aparece, a maior diferença primeiro. O galpão não vê número nenhum do
+    # Bling — só o produto, onde procurar e se já tem alguém recontando. O gestor vê os números e o resultado.
+    @bp.get("/inventario/recontagem")
+    @login_required
+    def recontagem_tela():
+        _tabelas()
+        gestor, eu, agora = _gestor(), _quem(), int(time.time())
+        with db_session() as c:
+            _tab_scan(c)
+            loc = _locais_fn(c)
+            divs = c.execute("SELECT id, sku, sku_key, nome, contado, bling, separados, criado_em FROM inv_divergencia WHERE status='aberta'").fetchall()
+            rec = {}
+            for r in c.execute("SELECT * FROM inv_recontar WHERE status IN ('pendente','recontando') OR (status='feita' AND terminou_em >= ?) "
+                               "ORDER BY id", (agora - 2 * 86400,)).fetchall():
+                rec[_kz(r["sku_key"])] = dict(r)                  # o mais recente de cada produto fica
+            vistos, itens = set(), []
+            for d in divs:
+                kz = _kz(d["sku_key"])
+                if kz in vistos:
+                    continue
+                vistos.add(kz)
+                r = rec.get(kz)
+                dif = (float(d["contado"] or 0) - float(d["bling"])) if d["bling"] is not None else None
+                est = "livre"
+                if r and r["status"] == "recontando":
+                    est = "recontando"
+                elif r and r["status"] == "feita":
+                    est = "recontado"                             # recontou e ainda não bateu
+                it = {"div_id": d["id"], "sku": d["sku"], "nome": d["nome"], "locais": loc(d["sku_key"]), "estado": est,
+                      "por": r["por"] if r else None, "quando": (r["terminou_em"] or r["comecou_em"]) if r else None,
+                      "recont_id": r["id"] if r and r["status"] in ("pendente", "recontando") else None,
+                      "_ord": abs(dif) if dif is not None else 0}
+                if gestor:
+                    it.update({"contado": d["contado"], "bling": d["bling"], "separados": d["separados"], "dif": dif,
+                               "antes": r["antes"] if r else None, "depois": r["depois"] if r else None})
+                itens.append(it)
+            # recontagens feitas que fizeram a divergência fechar (bateu): aparecem no fim como resolvidas
+            for kz, r in rec.items():
+                if kz in vistos or r["status"] != "feita":
+                    continue
+                it = {"div_id": None, "sku": r["sku"], "nome": r["nome"], "locais": [], "estado": "resolvido", "por": r["por"],
+                      "quando": r["terminou_em"], "recont_id": None, "_ord": 0}
+                if gestor:
+                    it.update({"antes": r["antes"], "depois": r["depois"]})
+                itens.append(it)
+        ordem = {"recontando": 1, "livre": 2, "recontado": 3, "resolvido": 4}
+        itens.sort(key=lambda x: (0 if (x["estado"] == "recontando" and x["por"] == eu) else ordem[x["estado"]], -x["_ord"], (x["nome"] or "")))
+        for x in itens:
+            x.pop("_ord", None)
+        return jsonify({"itens": itens, "gestor": gestor, "eu": eu,
+                        "livres": sum(1 for x in itens if x["estado"] == "livre"),
+                        "recontando": sum(1 for x in itens if x["estado"] == "recontando"),
+                        "recontados": sum(1 for x in itens if x["estado"] in ("recontado", "resolvido"))})
+
+    @bp.post("/inventario/recontagem/pegar")
+    @login_required
+    def recontagem_pegar():
+        """{sku} -> começa (ou continua) a recontagem desse produto pra quem pediu."""
+        _tabelas()
+        sku = str((request.get_json(silent=True) or {}).get("sku") or "").strip()
+        if not sku:
+            return jsonify({"error": "Qual produto?"}), 400
+        eu, agora = _quem(), int(time.time())
+        with db_session() as c:
+            _tab_scan(c)
+            kz = _kz(sku)
+            r = c.execute("SELECT id FROM inv_recontar WHERE LTRIM(sku_key,'0')=? AND status IN ('pendente','recontando') ORDER BY id DESC LIMIT 1",
+                          (kz,)).fetchone()
+            if r:
+                rid = int(r["id"])
+            else:
+                rid = _ins(c, "INSERT INTO inv_recontar (sku, sku_key, nome, status, motivo, pedido_por, pedido_em) VALUES (?,?,?,?,?,?,?)",
+                           (sku, _key(sku), _nome_sku(c, sku, _key(sku)), "pendente", "divergente", eu, agora))
+            linha, erro, st = _recont_comecar(c, rid, eu, agora)
+            if erro:
+                return jsonify({"error": erro}), st
+            item = _recont_item(c, linha, _gestor())
         return jsonify({"ok": True, "item": item})
 
     @bp.post("/inventario/recontar/<int:rid>/desistir")
