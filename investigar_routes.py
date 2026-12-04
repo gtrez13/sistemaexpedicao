@@ -714,7 +714,17 @@ def investigar(sku, divergencia_id=None):
             achados.append({"tipo": "SEM_EXPLICACAO", "qtd": resto, "grave": True,
                             "texto": f"{abs(resto):g} unidade(s) {'a mais no galpão' if resto > 0 else 'a menos no galpão'} sem explicação nos registros: "
                                      "pode ser saída sem bip (retirada manual, amostra, quebra) ou contagem errada."})
-    graves = [a for a in achados if a.get("grave")]
+    # Biel 04/12: "o Bling está sempre errado no Full do Meli" — o FULL do Bling não explica a diferença do galpão (Local).
+    # Principal = a causa da diferença do galpão; o Full (Bling x estoque real no ML) vai pro fim, como bloco separado.
+    LOCAL = CAUSAS_CONCRETAS | {"SEM_EXPLICACAO"}
+    ORDEM_FIM = {"LOTES_X_SALDO": 1, "KIT": 2, "FULL_ML": 3, "FULL_NEGATIVO": 4}
+    achados.sort(key=lambda a: (0, -abs(float(a.get("qtd") or 0))) if a["tipo"] in CAUSAS_CONCRETAS
+                 else (1, 0) if a["tipo"] == "SEM_EXPLICACAO" else (2, ORDEM_FIM.get(a["tipo"], 0)))
+    if full_neg and real_full is not None:
+        for a in achados:
+            if a["tipo"] == "FULL_NEGATIVO":
+                a["texto"] += f" Estoque real no Full pelo Mercado Livre: {real_full:g}."
+    graves = [a for a in achados if a["tipo"] in LOCAL]
     if dif is None:
         resumo = f"{len(achados)} achado(s)" + (f"; principal: {graves[0]['tipo']}" if graves else "")
     else:
