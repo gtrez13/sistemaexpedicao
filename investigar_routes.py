@@ -219,7 +219,7 @@ def ligar_worker():
 
 AUTO = (os.environ.get("INV_INVESTIGA_AUTO", "1") or "1").strip() not in ("0", "false", "False")
 AUTO_MAX = float(os.environ.get("INV_INVESTIGA_AUTO_MAX", "50") or 50)      # não resolve sozinho diferença maior que isso
-CAUSAS_CONCRETAS = {"VENDA_SEM_BAIXA", "BALANCO", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO"}
+CAUSAS_CONCRETAS = {"VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO", "BAIXA_DUPLICADA"}
 
 
 def _auto_resolver(l, laudo):
@@ -434,6 +434,33 @@ def _lancamentos_bling(pid, deposito, desde):
     return out
 
 
+def _qtd_no_pedido(bs, numero, sku, pid):
+    """Unidades do SKU no pedido de venda nº <numero> do Bling. WMS (pedidos.bling_numero) primeiro; senão API do Bling.
+    -> float ou None (não deu pra saber)."""
+    try:
+        with db_session() as c:
+            r = c.execute("""SELECT SUM(pp.quantidade) AS q FROM pedidos p JOIN pedido_produtos pp ON pp.pedido_id = p.id
+                              JOIN produtos pr ON pr.id = pp.produto_id WHERE CAST(p.bling_numero AS TEXT) = ? AND UPPER(pr.sku) = UPPER(?)""",
+                          (str(numero), sku)).fetchone()
+            if r and r["q"] is not None:
+                return float(r["q"])
+    except Exception:
+        pass
+    try:
+        r = bs._get("/pedidos/vendas", params={"numero": numero, "limite": 5})
+        lst = [x for x in ((r.json() or {}).get("data") or []) if str(x.get("numero")) == str(numero)]
+        if len(lst) != 1:
+            return None
+        d = (bs._get(f"/pedidos/vendas/{lst[0]['id']}").json() or {}).get("data") or {}
+        q = 0.0
+        for it in d.get("itens") or []:
+            if str(it.get("codigo") or "").lower() == sku.lower() or str((it.get("produto") or {}).get("id") or "") == str(pid):
+                q += float(it.get("quantidade") or 0)
+        return q if d.get("itens") else None
+    except Exception:
+        return None
+
+
 def _origem(x):
     lo = x.get("linkOrigem") or {}
     if isinstance(lo, dict):
@@ -531,11 +558,12 @@ def _wms_saidas(c, sku, desde_ts):
     """O que o WMS expediu desse SKU: pedidos CONCLUIDO (com quantidade) + remessas Full enviadas."""
     out = {"pedidos": [], "full": []}
     try:
-        rows = c.execute("""SELECT p.ml_id, p.origem, p.logistic_type, p.status, p.atualizado_em, pp.quantidade, pp.quantidade_bipada
+        rows = c.execute("""SELECT p.ml_id, p.bling_numero, p.origem, p.logistic_type, p.status, p.atualizado_em, pp.quantidade, pp.quantidade_bipada
                               FROM pedido_produtos pp JOIN produtos pr ON pr.id = pp.produto_id JOIN pedidos p ON p.id = pp.pedido_id
                              WHERE UPPER(pr.sku) = UPPER(?) AND p.status IN ('CONCLUIDO','ARQUIVADO') ORDER BY p.atualizado_em DESC LIMIT 500""", (sku,)).fetchall()
         for r in rows:
-            out["pedidos"].append({"pedido": r["ml_id"], "origem": r["origem"] or "ML", "logistica": r["logistic_type"], "status": r["status"],
+            out["pedidos"].append({"pedido": r["ml_id"], "pv": str(r["bling_numero"] or "").strip(), "origem": r["origem"] or "ML",
+                                   "logistica": r["logistic_type"], "status": r["status"],
                                    "qtd": float(r["quantidade"] or 0), "em": str(r["atualizado_em"] or "")})
     except Exception as e:
         out["erro_pedidos"] = str(e)[:150]
@@ -655,29 +683,74 @@ def investigar(sku, divergencia_id=None):
         fontes["lancamentos"] = lanc[:300]
         bal = [x for x in lanc if (x.get("es") or "").upper() == "B" or x.get("balanco") or (x.get("origem") or {}).get("tipo", "").lower().startswith("balan")]
         if bal:
-            tot = sum((x.get("balanco") or x.get("qtd") or 0) for x in bal)
-            achados.append({"tipo": "BALANCO", "qtd": tot, "grave": True,
-                            "texto": f"{len(bal)} balanço(s) manual(is) no período: " + "; ".join(
-                                f"{(x.get('em') or '')[:10]} {x.get('usuario') or ''} saldo {x.get('saldo_anterior'):g} -> {(x.get('balanco') or x.get('qtd') or 0):g}"
-                                for x in bal[:8]) + (" …" if len(bal) > 8 else "")})
-        # venda sem baixa: pedidos expedidos no WMS cujo número não aparece como origem de saída no Bling
-        orig_nums = {(x.get("origem") or {}).get("numero") for x in lanc if (x.get("saida") or 0) > 0}
-        orig_titulos = " ".join((x.get("origem") or {}).get("titulo", "") for x in lanc if (x.get("saida") or 0) > 0)
+            # balanço PÕE o saldo num número: o efeito é (novo - anterior). Não dá pra saber se estava certo, então é pista,
+            # não explicação (não entra na conta nem no ajuste automático). Antes somava o saldo novo inteiro (errado).
+            def _efeito(x):
+                novo = x.get("balanco") or x.get("qtd") or 0
+                return float(novo) - float(x.get("saldo_anterior") or 0)
+            tot = sum(_efeito(x) for x in bal)
+            achados.append({"tipo": "BALANCO", "qtd": tot, "grave": False,
+                            "texto": f"{len(bal)} balanço(s) manual(is) no período (efeito somado {tot:+g}): " + "; ".join(
+                                f"{(x.get('em') or '')[:10]} {x.get('usuario') or ''} saldo {float(x.get('saldo_anterior') or 0):g} -> "
+                                f"{float(x.get('balanco') or x.get('qtd') or 0):g} ({_efeito(x):+g})"
+                                for x in bal[:8]) + (" …" if len(bal) > 8 else "") + ". Se algum desses foi feito com o número errado, é daí a diferença."})
+        # venda sem baixa: pedido expedido pelo WMS cujo número NO BLING (PV) não aparece como origem de saída nos lançamentos.
+        # (Biel 04/12: o Bling mostra o nº do pedido dele — 61231 —, não o ID do ML; pedido sem PV no WMS não dá pra conferir.)
+        lanc_ini = min((datetime.fromisoformat(x["em"]) for x in lanc if x.get("em") and "T" in str(x["em"])), default=None)
+        orig_nums = {str((x.get("origem") or {}).get("numero") or "") for x in lanc if (x.get("saida") or 0) > 0}
         sem = []
         for p in saidas["pedidos"]:
-            mlid = str(p.get("pedido") or "")
-            if not mlid:
+            pv = str(p.get("pv") or "")
+            if not pv or pv in orig_nums:
                 continue
-            if mlid in orig_nums or mlid in orig_titulos:
-                continue
-            if str(p.get("origem")).upper() == "COMERCIAL" and mlid in orig_nums:
-                continue
+            try:                                   # mais antigo que os lançamentos lidos: não dá pra afirmar nada
+                if lanc_ini and p.get("em") and datetime.fromisoformat(str(p["em"])[:19]).replace(tzinfo=BRT) < lanc_ini:
+                    continue
+            except Exception:
+                pass
             sem.append(p)
+
+        # baixa em dobro: o mesmo pedido de venda baixou o estoque mais vezes do que tinha unidades
+        por_ped = {}
+        for x in lanc:
+            o = x.get("origem") or {}
+            num = str(o.get("numero") or "")
+            if not num or not str(o.get("tipo") or "").lower().startswith("pedido"):
+                continue
+            d = por_ped.setdefault(num, {"sai": 0.0, "ent": 0.0, "n": 0, "quando": [], "titulo": o.get("titulo") or ""})
+            d["sai"] += x.get("saida") or 0
+            d["ent"] += x.get("entrada") or 0
+            if (x.get("saida") or 0) > 0:
+                d["n"] += 1
+                d["quando"].append(str(x.get("em") or "")[:16].replace("T", " "))
+        dobro, suspeita = [], []
+        for num, d in list(por_ped.items()):
+            liq = d["sai"] - d["ent"]
+            if d["n"] < 2 or liq <= 0:
+                continue
+            qp = _qtd_no_pedido(bs, num, sku, pid)
+            if qp is None:
+                suspeita.append((num, d, liq))
+            elif liq - qp >= 1:
+                dobro.append((num, d, liq, qp))
+            if len(dobro) + len(suspeita) >= 10:
+                break
+        if dobro:
+            q = sum(liq - qp for _, _, liq, qp in dobro)
+            achados.append({"tipo": "BAIXA_DUPLICADA", "qtd": q, "grave": True,
+                            "texto": f"{len(dobro)} pedido(s) baixaram o estoque a mais no Bling ({q:g} un. a mais): "
+                                     + "; ".join(f"pedido {num} tinha {qp:g} e baixou {liq:g} ({', '.join(d['quando'][:4])})" for num, d, liq, qp in dobro[:6])
+                                     + ". O produto continua na prateleira e o Bling acha que saiu: lançar entrada da diferença."})
+        if suspeita:
+            achados.append({"tipo": "BAIXA_DUPLICADA_SUSPEITA", "qtd": sum(liq for _, _, liq in suspeita), "grave": False,
+                            "texto": "Pedido(s) que baixaram o estoque mais de uma vez (não consegui ler quantas unidades o pedido tinha): "
+                                     + "; ".join(f"pedido {num}: {d['n']} saídas, {liq:g} un. ({', '.join(d['quando'][:4])})" for num, d, liq in suspeita[:6])
+                                     + ". Confira no Bling se o pedido tinha essa quantidade."})
         if sem:
             q = sum(p["qtd"] for p in sem)
             achados.append({"tipo": "VENDA_SEM_BAIXA", "qtd": -q, "grave": True,
-                            "texto": f"{len(sem)} pedido(s) expedido(s) pelo WMS ({q:g} un.) sem saída com esse número nos lançamentos do Bling: "
-                                     + ", ".join(f"{p['pedido']} ({p['origem']}, {p['qtd']:g})" for p in sem[:10]) + (" …" if len(sem) > 10 else "")
+                            "texto": f"{len(sem)} pedido(s) expedido(s) pelo WMS ({q:g} un.) sem saída desse pedido nos lançamentos do Bling: "
+                                     + ", ".join(f"PV {p['pv']} / {p['pedido']} ({p['origem']}, {p['qtd']:g})" for p in sem[:10]) + (" …" if len(sem) > 10 else "")
                                      + ". Confira no Bling se o pedido lançou estoque (pode ter lançado pela NF, com outro número)."})
     fontes["wms_saidas"] = {"pedidos_n": len(saidas["pedidos"]), "full": saidas["full"][:20]}
 
@@ -736,7 +809,7 @@ def investigar(sku, divergencia_id=None):
     explicado = 0.0
     if dif is not None:
         for a in achados:
-            if a["tipo"] in ("VENDA_SEM_BAIXA", "BALANCO", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA"):
+            if a["tipo"] in ("VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "BAIXA_DUPLICADA"):
                 explicado += a["qtd"]
             elif a["tipo"] == "NAO_ACHADO" and dif > 0:
                 explicado += min(a["qtd"], dif - explicado)
@@ -748,7 +821,7 @@ def investigar(sku, divergencia_id=None):
     # Biel 04/12: "o Bling está sempre errado no Full do Meli" — o FULL do Bling não explica a diferença do galpão (Local).
     # Principal = a causa da diferença do galpão; o Full (Bling x estoque real no ML) vai pro fim, como bloco separado.
     LOCAL = CAUSAS_CONCRETAS | {"SEM_EXPLICACAO"}
-    ORDEM_FIM = {"LOTES_X_SALDO": 1, "KIT": 2, "FULL_ML": 3, "FULL_NEGATIVO": 4}
+    ORDEM_FIM = {"BALANCO": -1, "BAIXA_DUPLICADA_SUSPEITA": 0, "LOTES_X_SALDO": 1, "KIT": 2, "FULL_ML": 3, "FULL_NEGATIVO": 4}
     achados.sort(key=lambda a: (0, -abs(float(a.get("qtd") or 0))) if a["tipo"] in CAUSAS_CONCRETAS
                  else (1, 0) if a["tipo"] == "SEM_EXPLICACAO" else (2, ORDEM_FIM.get(a["tipo"], 0)))
     if full_neg and real_full is not None:
@@ -768,24 +841,35 @@ def investigar(sku, divergencia_id=None):
 
 
 def _sugestao(achados, real_full, full_neg):
+    """O que fazer, na ordem: primeiro o que corrige o galpão (Local), por último o Full (separado)."""
     s = []
     tipos = {a["tipo"] for a in achados}
-    if "FULL_NEGATIVO" in tipos and real_full is not None:
-        s.append(f"Balanço do depósito FULL do Bling para {real_full:g} (estoque real do ML). Não altera o Local.")
-    if "VENDA_SEM_BAIXA" in tipos:
-        s.append("Conferir os pedidos listados no Bling: se não lançaram estoque, lançar a saída (ou aceitar a contagem).")
-    if "BALANCO" in tipos:
-        s.append("Olhar os balanços manuais: quem fez e por quê; se foi indevido, o admin põe a contagem no Bling.")
-    if "LOTES_X_SALDO" in tipos:
-        s.append("Pedir ao Bling/ajustar lotes: baixas sem lote deixam o FEFO errado (não muda a quantidade total).")
+    corrige_na_origem = False
     if "DEVOLUCAO_SEM_NF" in tipos:
         s.append("Gerar a NF de devolução no Bling pela tela Devoluções (o estoque volta sozinho).")
+        corrige_na_origem = True
     if "RECEBIMENTO_SEM_ENTRADA" in tipos:
-        s.append("Terminar a entrada da NF no Recebimento (manifestar/importar/lançar).")
+        s.append("Terminar a entrada da NF no Recebimento (o estoque entra sozinho).")
+        corrige_na_origem = True
     if "NAO_ACHADO" in tipos:
         s.append("Em Não achados, marcar 'Achei' para devolver o saldo ao Bling.")
+        corrige_na_origem = True
+    if "VENDA_SEM_BAIXA" in tipos:
+        s.append("Conferir os pedidos listados no Bling: se não lançaram estoque, lançar a saída do pedido.")
+        corrige_na_origem = True
+    if "BAIXA_DUPLICADA" in tipos:
+        s.append("Pedido baixou o estoque em dobro: estornar a saída repetida no Bling (ou usar 'Ajustar no Bling' só para essas unidades).")
+    if "BALANCO" in tipos:
+        s.append("Olhar os balanços manuais listados: quem fez e por quê.")
     if "SEM_EXPLICACAO" in tipos:
-        s.append("Pôr a contagem no Bling (botão da divergência) e registrar a perda/sobra.")
+        s.append("O que sobrou sem explicação: 'Ajustar no Bling' (ou Recontar se tiver dúvida na contagem).")
+    if corrige_na_origem:
+        s.append("ATENÇÃO: se corrigir pela origem (nota, entrada, 'Achei', saída do pedido), essas unidades já entram no Bling por lá — "
+                 "não use 'Ajustar no Bling' para elas também, senão conta duas vezes. Depois, 'Manter o Bling' ou Recontar.")
+    if "LOTES_X_SALDO" in tipos:
+        s.append("Lotes: baixas sem lote deixam o FEFO errado (não muda a quantidade total).")
+    if "FULL_NEGATIVO" in tipos and real_full is not None:
+        s.append(f"Full (separado do galpão): balanço do depósito FULL do Bling para {real_full:g}, que é o estoque real no Mercado Livre. Não mexe no Local.")
     return s
 
 
