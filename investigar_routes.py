@@ -226,7 +226,7 @@ def ligar_worker():
 AUTO = (os.environ.get("INV_INVESTIGA_AUTO", "1") or "1").strip() not in ("0", "false", "False")
 AUTO_MAX = float(os.environ.get("INV_INVESTIGA_AUTO_MAX", "50") or 50)      # não resolve sozinho diferença maior que isso
 CAUSAS_CONCRETAS = {"VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "DEVOLUCAO_ML_SEM_REGISTRO", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO", "BAIXA_DUPLICADA",
-                    "REMESSA_FULL_SEM_NF", "ENTRADA_DUPLICADA", "RECEBIMENTO_A_MENOS", "PEDIDO_CANCELADO_COM_BAIXA"}
+                    "REMESSA_FULL_SEM_NF", "ENTRADA_DUPLICADA", "RECEBIMENTO_A_MENOS", "PEDIDO_CANCELADO_COM_BAIXA", "ESTORNO_APOS_BALANCO"}
 
 
 def _auto_resolver(l, laudo):
@@ -927,10 +927,10 @@ def _historico_devolucoes(c, sku):
 # ─────────────────────────── a investigação ───────────────────────────
 ORIGEM = {"VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "DEVOLUCAO_ML_SEM_REGISTRO", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO",
           "REMESSA_FULL_SEM_NF", "PEDIDO_CANCELADO_COM_BAIXA"}                                                                       # corrige pela origem
-DOBRO = {"BAIXA_DUPLICADA", "ENTRADA_DUPLICADA", "RECEBIMENTO_A_MENOS"}                                       # Bling lançou a mais
+DOBRO = {"BAIXA_DUPLICADA", "ENTRADA_DUPLICADA", "RECEBIMENTO_A_MENOS", "ESTORNO_APOS_BALANCO"}                                       # Bling lançou a mais
 CURTO = {"VENDA_SEM_BAIXA": "venda sem baixa", "DEVOLUCAO_SEM_NF": "devolução sem NF", "DEVOLUCAO_ML_SEM_REGISTRO": "devolução do ML fora do WMS", "RECEBIMENTO_SEM_ENTRADA": "entrada da NF não lançada",
          "NAO_ACHADO": "'não achado' que zerou o Bling", "REMESSA_FULL_SEM_NF": "remessa Full sem NF", "BAIXA_DUPLICADA": "pedido baixou em dobro",
-         "ENTRADA_DUPLICADA": "nota entrou em dobro", "RECEBIMENTO_A_MENOS": "nota entrou inteira e chegou menos",
+         "ENTRADA_DUPLICADA": "nota entrou em dobro", "RECEBIMENTO_A_MENOS": "nota entrou inteira e chegou menos", "ESTORNO_APOS_BALANCO": "estorno de pedido depois do balanço",
          "PEDIDO_CANCELADO_COM_BAIXA": "pedido cancelado que baixou o Bling"}
 
 
@@ -1358,6 +1358,25 @@ def investigar(sku, divergencia_id=None, leve=False):
                                      + "; ".join(f"{d['tipo']} {num}: {d['n']}x {d['qs'][0]:g} ({', '.join(d['quando'][:4])})" for num, d, liq in e_susp[:6])
                                      + ". Confira no Bling se a nota entrou em dobro."})
 
+        # 11b) estorno de pedido DEPOIS de um balanço (Plug 07/12: 2 estornos de +3000 após o balanço de 11/06 que pôs 300). O Bling
+        # avisa na observação: "Entre o lançamento de estoque e o estorno (Pedido de venda N) foi inserido um balanço". A saída do
+        # pedido já tinha sido absorvida pelo balanço; o estorno devolve unidades que não existem -> o Bling fica com a mais.
+        RX_EST = re.compile(r"entre o lan[çc]amento de estoque e o estorno", re.I)
+        est = [(t, x) for t, x in lanc_jan if (x.get("entrada") or 0) > 0 and RX_EST.search((x.get("obs") or "") + " " + str((x.get("origem") or {}).get("titulo") or ""))]
+        if est:
+            for _, x in est:
+                usados.add(x["id"])
+            q = sum(float(x["entrada"]) for _, x in est)
+
+            def _ped(x):
+                m = re.search(r"pedido de venda\s*(\d+)", x.get("obs") or "", re.I)
+                return m.group(1) if m else "?"
+            achados.append({"tipo": "ESTORNO_APOS_BALANCO", "qtd": -q, "grave": True,
+                            "texto": f"{len(est)} estorno(s) de pedido feitos DEPOIS de um balanço ({q:g} un. devolvidas ao Bling): "
+                                     + "; ".join(f"{_dia(t)} pedido {_ped(x)} +{float(x['entrada']):g}" for t, x in est[:8])
+                                     + ". O próprio Bling avisa que um balanço entrou entre a baixa e o estorno: a saída já estava no balanço, "
+                                       "então o estorno devolveu unidades que não existem. O Bling tem isso a mais que o galpão."})
+
         # 12a) transferência entre depósitos (guincho 07/12: "Transferência (o produto está na devolução)"): o Bling tirou do Local e pôs
         # em outro depósito. Se o produto continua na prateleira, a contagem dá a mais exatamente isso.
         def _eh_transf(x):
@@ -1586,7 +1605,8 @@ def investigar(sku, divergencia_id=None, leve=False):
             if a["tipo"] == "FULL_NEGATIVO":
                 a["texto"] += f" Estoque real no Full pelo Mercado Livre: {real_full:g}."
     graves = [a for a in achados if a["tipo"] in LOCAL]
-    ver = _veredito(dif, explicado, achados, recont)
+    bling_certo = (bling_local + sum(float(a.get("qtd") or 0) for a in achados if a["tipo"] in ORIGEM | DOBRO)) if dif is not None else None
+    ver = _veredito(dif, explicado, achados, recont, bling_certo)
     if dif is None:
         resumo = f"{len(achados)} achado(s)" + (f"; principal: {graves[0]['tipo']}" if graves else "")
     else:
@@ -1602,7 +1622,7 @@ ROTULO_ACAO = {"BATEU": "Bateu", "CORRIGIDO": "Corrigido pelo robô", "CORRIGIR_
                "RECONTAR": "Recontar", "RECONTAR_UNIDADE": "Recontar em unidades", "VER": "Ver achados"}
 
 
-def _veredito(dif, explicado, achados, recont):
+def _veredito(dif, explicado, achados, recont, bling_certo=None):
     """Uma ação só, com a confiança, pro gestor não ter que ler o laudo inteiro (Biel 07/12: 'deixar ele foda')."""
     def v(acao, nivel, texto):
         return {"acao": acao, "rotulo": ROTULO_ACAO[acao], "nivel": nivel, "texto": texto}
@@ -1617,6 +1637,13 @@ def _veredito(dif, explicado, achados, recont):
     causas = [a for a in achados if a["tipo"] in ORIGEM | DOBRO]
     lista = ", ".join(f"{CURTO[a['tipo']]} {float(a['qtd']):+g}" for a in causas)
     resto = dif - (explicado or 0)
+    # 07/12 (Plug 293 x 3200): contagens que não batem entre si vêm antes de tudo — mas dizendo que número esperar
+    a0 = float((recont or {}).get("antes") or 0)
+    d0 = float((recont or {}).get("depois") or 0) if recont else None
+    if recont is not None and a0 > 0 and abs(d0 - a0) >= 1:
+        esp = (f" Pelo que o robô achou ({lista}), o Bling certo seria uns {bling_certo:g}: se a recontagem der perto disso, 'Ajustar no Bling'."
+               if causas and bling_certo is not None else "")
+        return v("RECONTAR", "baixa", f"As duas contagens não bateram entre si ({a0:g} e {d0:g}): conte de novo com calma (caixa fechada conta as unidades de dentro).{esp}")
     if causas and abs(resto) < 1 and all(a.get("corrigido") for a in causas):
         return v("CORRIGIDO", "alta", f"Explicado e corrigido pelo robô: {lista}. O Bling recebe as unidades pela NF; a divergência fecha sozinha na próxima conferência.")
     if causas and abs(resto) < 1:
@@ -1689,6 +1716,8 @@ def _sugestao(achados, real_full, full_neg):
         corrige_na_origem = True
     if "BAIXA_DUPLICADA" in tipos:
         s.append("Pedido baixou o estoque em dobro: estornar a saída repetida no Bling (ou usar 'Ajustar no Bling' só para essas unidades).")
+    if "ESTORNO_APOS_BALANCO" in tipos:
+        s.append("Estorno de pedido depois do balanço devolveu unidades que não existem: 'Ajustar no Bling' tira essas unidades (depois de recontar, se as contagens não bateram).")
     if "ENTRADA_DUPLICADA" in tipos:
         s.append("Nota entrou em dobro: estornar a entrada repetida no Bling (ou 'Ajustar no Bling' só para essas unidades).")
     if "PEDIDO_CANCELADO_COM_BAIXA" in tipos:
