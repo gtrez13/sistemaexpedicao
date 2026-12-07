@@ -30,7 +30,8 @@ PYEOF
 sudo systemctl restart "$SVC"; sleep 4
 if systemctl is-active --quiet "$SVC"; then
   echo "OK ($SVC no ar). Log: journalctl -u $SVC -f | grep INVESTIGA"
-  echo "Desfazer: cp -p $BK/tarefas_routes.py . && rm -f investigar_routes.py && sudo systemctl restart $SVC"
+  if [ -f $BK/investigar_routes.py ]; then echo "Desfazer: cp -p $BK/investigar_routes.py $BK/tarefas_routes.py . && sudo systemctl restart $SVC"
+  else echo "Desfazer: cp -p $BK/tarefas_routes.py . && rm -f investigar_routes.py && sudo systemctl restart $SVC"; fi
 else
-  cp -p $BK/tarefas_routes.py .; sudo systemctl restart "$SVC"; echo "NÃO SUBIU: voltei o backup. journalctl -u $SVC -n 50"; exit 1
+  cp -p $BK/tarefas_routes.py .; [ -f $BK/investigar_routes.py ] && cp -p $BK/investigar_routes.py . ; sudo systemctl restart "$SVC"; echo "NÃO SUBIU: voltei o backup. journalctl -u $SVC -n 50"; exit 1
 fi
