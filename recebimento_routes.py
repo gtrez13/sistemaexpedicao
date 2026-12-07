@@ -594,6 +594,20 @@ def _pc_por_descricao(it, pc_itens, grupos_nf=None):
     return cands[0]
 
 
+def _nome_corrige(x, alvo, opcoes, nome_de):
+    """Biel 07/12 (pedido 3336): o código casou o item do pedido com um produto da nota de NOME totalmente diferente
+    (Frutosamina do pedido caiu na Fosfatase da nota: 6+3 = 9 e a Frutosamina ficou 'fora do pedido').
+    Se o nome do item NÃO combina com o que o código achou e combina claramente com UM outro, fica com o outro.
+    Sem alternativa clara, mantém o que o código achou (o nome no pedido do Bling às vezes é bem diferente do da nota)."""
+    dx = (x or {}).get("descricao")
+    if alvo is None or not _desc_key(dx):
+        return alvo
+    if max((_sim(dx, n) for n in nome_de(alvo)), default=1.0) >= 0.34:
+        return alvo
+    boas = [o for o in opcoes if o is not alvo and max((_sim(dx, n) for n in nome_de(o)), default=0.0) >= 0.6]
+    return boas[0] if len(boas) == 1 else alvo
+
+
 def _grupos(itens_nf, pc):
     """Junta por PRODUTO: o mesmo produto pode vir em várias linhas da nota (um lote por linha) e/ou do pedido.
     -> (grupos [{nf: [...], pc: [...]}], itens do pedido que não casaram com nenhum produto da nota)"""
@@ -608,6 +622,7 @@ def _grupos(itens_nf, pc):
     for x in (pc or {}).get("itens") or []:
         g = (next((g for g in grupos if any(x.get("sku") and o.get("sku") and _up(x["sku"]) == _up(o["sku"]) for o in g["nf"])), None)
              or next((g for g in grupos if any(x.get("cprod") and o.get("cprod") and _cod(x["cprod"]) == _cod(o["cprod"]) for o in g["nf"])), None))
+        g = _nome_corrige(x, g, grupos, lambda gg: [o.get("descricao") for o in gg["nf"]])
         if not g:   # 3) mesma DESCRIÇÃO, única dos dois lados (27/11)
             g = next((g for g in grupos if not g["pc"] and not any(o.get("sku") for o in g["nf"])
                       and _pc_por_descricao(g["nf"][0], (pc or {}).get("itens") or [], grupos) is x), None)
@@ -719,14 +734,22 @@ def lote_da_descricao(desc):
 
 
 def _item_pc(pc, it):
-    """Item do pedido que corresponde ao item da nota: SKU igual, ou código do fornecedor igual."""
-    for x in pc["itens"]:
-        if x["sku"] and it["sku"] and str(x["sku"]).upper() == str(it["sku"]).upper():
+    """Item do pedido que corresponde ao item da nota: SKU igual, ou código do fornecedor igual.
+    07/12: mais de um item do pedido com o mesmo código (ou código casando com produto de nome diferente) -> decide pelo nome."""
+    itens = pc["itens"]
+    for x in itens:
+        if x.get("sku") and it.get("sku") and str(x["sku"]).upper() == str(it["sku"]).upper():
             return x
-    for x in pc["itens"]:
-        if x["cprod"] and it["cprod"] and str(x["cprod"]).upper() == str(it["cprod"]).upper():
-            return x
-    return None
+    cands = [x for x in itens if x.get("cprod") and it.get("cprod") and _cod(x["cprod"]) == _cod(it["cprod"])]
+    if not cands:
+        return None
+    if len(cands) > 1 and _desc_key(it.get("descricao")):
+        cands.sort(key=lambda x: -_sim(it.get("descricao"), x.get("descricao")))
+    alvo = cands[0]
+    if not _desc_key(alvo.get("descricao")) or not _desc_key(it.get("descricao")) or _sim(it["descricao"], alvo["descricao"]) >= 0.34:
+        return alvo
+    boas = [x for x in itens if x is not alvo and _desc_key(x.get("descricao")) and _sim(it["descricao"], x["descricao"]) >= 0.6]
+    return boas[0] if len(boas) == 1 else alvo
 
 
 def _preencher_skus_pelo_pedido(c, d: dict):
@@ -741,7 +764,7 @@ def _preencher_skus_pelo_pedido(c, d: dict):
             continue
         pi = None
         if it["cprod"]:
-            pi = next((x for x in pc["itens"] if x["cprod"] and _cod(x["cprod"]) == _cod(it["cprod"]) and x["sku"]), None)
+            pi = _item_pc({"itens": [x for x in pc["itens"] if x.get("sku")]}, {"sku": None, "cprod": it["cprod"], "descricao": it.get("descricao")})
         origem = "pedido"
         if not pi:   # 27/11: mesma descrição (única) no pedido
             pi = _pc_por_descricao(it, pc["itens"], grupos)
@@ -2295,7 +2318,7 @@ def plano_entrada(nid, resumo=None):
 
     # itens: produto do Bling pelo item do pedido (SKU / código do fornecedor)
     pc_itens = [{"sku": (i.get("produto") or {}).get("codigo"), "cprod": i.get("codigoFornecedor"), "pid": (i.get("produto") or {}).get("id"),
-                 "valor": i.get("valor"), "qtd": i.get("quantidade")} for i in pc.get("itens") or []]
+                 "descricao": i.get("descricao"), "valor": i.get("valor"), "qtd": i.get("quantidade")} for i in pc.get("itens") or []]
     ids = []
     rastros = None
     for it in itens:
