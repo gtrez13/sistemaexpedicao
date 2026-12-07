@@ -1974,13 +1974,15 @@ def registrar(bp):
             ids_antes TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS inv_scan_fila (por TEXT PRIMARY KEY, n INTEGER, em BIGINT)""")
 
-    def _kit_bling(sku):
-        """-> (eh_kit, componentes[str]) pelo formato do produto no Bling (E = composição/kit). Erro -> (False, [])."""
+    def _kit_bling(sku, estrito=False):
+        """-> (eh_kit, componentes[str]) pelo formato do produto no Bling (E = composição/kit). Erro -> (False, []);
+        estrito=True: erro -> (None, []) (07/12: não gravar 'não é kit' só porque o Bling não respondeu)."""
+        falhou = (None, []) if estrito else (False, [])
         try:
             NA, bs = _bling()
             r = NA._bling_req(bs._get, "/produtos", params={"codigo": sku, "limite": 5})
             if r.status_code != 200:
-                return False, []
+                return falhou
             prods = [p for p in ((r.json() or {}).get("data") or []) if str(p.get("codigo", "")).lower() == sku.lower()]
             if not prods:
                 return False, []
@@ -1997,7 +1999,64 @@ def registrar(bp):
                 pass
             return True, comps
         except Exception:
-            return False, []
+            return falhou
+
+    # ── kit / estrutura fora do inventário (Biel 07/12: "tudo que for kit ou estrutura tem que sair daqui") ──
+    def _kit_conhecido(c, sku):
+        """True/False se já se sabe (cache do bip ou da checagem), None se nunca foi conferido no Bling."""
+        try:
+            r = c.execute("SELECT kit FROM inv_scan_cod WHERE codigo=? OR LOWER(sku)=? ORDER BY kit DESC LIMIT 1",
+                          (str(sku).strip().lower(), str(sku).strip().lower())).fetchone()
+            return None if r is None or r["kit"] is None else bool(r["kit"])
+        except Exception:
+            return None
+
+    def _kit_gravar(c, sku, kit, comps=()):
+        cod = str(sku).strip().lower()
+        if c.execute("SELECT 1 FROM inv_scan_cod WHERE codigo=?", (cod,)).fetchone():
+            c.execute("UPDATE inv_scan_cod SET kit=?, comps=?, em=? WHERE codigo=?", (1 if kit else 0, "|".join(comps or []), int(time.time()), cod))
+        else:
+            c.execute("INSERT INTO inv_scan_cod (codigo, sku, nome, kit, comps, em) VALUES (?,?,?,?,?,?)",
+                      (cod, sku, None, 1 if kit else 0, "|".join(comps or []), int(time.time())))
+
+    def _kit_tirar(c, sku):
+        """Kit/estrutura sai do inventário: fecha a divergência, cancela a recontagem e tira as contagens dele da soma
+        (descartado=3 = era kit; o produto base é que se conta)."""
+        kz = _kz(sku)
+        c.execute("UPDATE inv_divergencia SET status='kit', decidido_por='sistema', decidido_em=?, "
+                  "bling_msg='Kit/estrutura no Bling: não se conta (conte o produto base)' "
+                  "WHERE LTRIM(sku_key,'0')=? AND status IN ('aberta','recontar')", (int(time.time()), kz))
+        c.execute("UPDATE inv_recontar SET status='cancelada' WHERE LTRIM(sku_key,'0')=? AND status IN ('pendente','recontando')", (kz,))
+        c.execute("UPDATE inv_scan SET descartado=3 WHERE LTRIM(sku_key,'0')=? AND COALESCE(descartado,0)=0", (kz,))
+
+    _kits = {"rodando": False, "tentou": {}}
+
+    def _checar_kits(skus):
+        """Pergunta ao Bling (por trás, devagar) se o produto é kit/estrutura; se for, tira do inventário."""
+        agora = time.time()
+        fila = [k for k in dict.fromkeys(x for x in skus if x) if agora - _kits["tentou"].get(_kz(k), 0) > 1800]
+        if _kits["rodando"] or not fila:
+            return
+        _kits["rodando"] = True
+
+        def rodar():
+            try:
+                for sku in fila[:25]:
+                    _kits["tentou"][_kz(sku)] = time.time()
+                    kit, comps = _kit_bling(sku, estrito=True)
+                    if kit is None:
+                        continue                      # Bling não respondeu: tenta de novo em 30 min
+                    with db_session() as c:
+                        _kit_gravar(c, sku, kit, comps)
+                        if kit:
+                            _kit_tirar(c, sku)
+                            _LOG.info("[inv-kit] %s é kit/estrutura: saiu do inventário", sku)
+                    time.sleep(0.4)
+            except Exception as e:
+                _LOG.warning("[inv-kit] %s", e)
+            finally:
+                _kits["rodando"] = False
+        threading.Thread(target=rodar, daemon=True, name="inv-kit").start()
 
     NAO_ACHOU = "Produto não encontrado"
 
@@ -2221,6 +2280,9 @@ def registrar(bp):
         """Soma TODAS as contagens de hoje desse produto (bip + na mão + outros cantos + outras pessoas) e confere o total
         com o Bling: abre/atualiza a divergência se não bate, fecha sozinha se passou a bater. -> (total, n, bate, div_id)."""
         kz = _kz(kk)
+        if _kit_conhecido(c, sku or kk):
+            _kit_tirar(c, sku or kk)
+            return 0.0, 0, True, None
         t = c.execute("SELECT COALESCE(SUM(qtd),0) AS t, COUNT(*) AS n FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?", (_ini(c), kz)).fetchone()
         total, n = float(t["t"] or 0), int(t["n"] or 0)
         sep = float(sep or 0)
@@ -2257,6 +2319,11 @@ def registrar(bp):
             _scan_limpar_fantasmas(c)
         except Exception:
             pass
+        try:
+            _checar_kits([r["sku"] for r in c.execute("SELECT DISTINCT sku FROM inv_divergencia WHERE status='aberta'").fetchall()
+                          if _kit_conhecido(c, r["sku"]) is None])
+        except Exception as e:
+            _LOG.warning("[inv-kit] reconciliar: %s", e)
         # produto contado sem nome (Bling fora do ar na hora do bip): completa pelo WMS; o que faltar, pergunta ao Bling por trás
         try:
             faltam = []
@@ -2542,8 +2609,14 @@ def registrar(bp):
             for r in c.execute("SELECT * FROM inv_recontar WHERE status IN ('pendente','recontando') OR (status='feita' AND terminou_em >= ?) "
                                "ORDER BY id", (agora - 2 * 86400,)).fetchall():
                 rec[_kz(r["sku_key"])] = dict(r)                  # o mais recente de cada produto fica
-            vistos, itens, sem_nome = set(), [], []
+            vistos, itens, sem_nome, sem_kit = set(), [], [], []
             for d in divs:
+                kt = _kit_conhecido(c, d["sku"])
+                if kt:
+                    _kit_tirar(c, d["sku"])
+                    continue
+                if kt is None:
+                    sem_kit.append(d["sku"])
                 kz = _kz(d["sku_key"])
                 if kz in vistos:
                     continue
@@ -2581,6 +2654,7 @@ def registrar(bp):
                     it.update({"antes": r["antes"], "depois": r["depois"]})
                 itens.append(it)
         _buscar_nomes(sem_nome)
+        _checar_kits(sem_kit)
         ordem = {"recontando": 1, "livre": 2, "recontado": 3, "resolvido": 4}
         itens.sort(key=lambda x: (0 if (x["estado"] == "recontando" and x["por"] == eu) else ordem[x["estado"]], -x["_ord"], (x["nome"] or "")))
         for x in itens:
