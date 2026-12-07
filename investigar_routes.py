@@ -22,7 +22,7 @@ Pistas (não entram na conta): BLING_NEGATIVO, BALANCO, LANCAMENTO_MANUAL, UNIDA
   CAUSAS_A_MAIS, *_SUSPEITA, LOTES_X_SALDO, KIT. Full (separado do galpão): FULL_ML, FULL_NEGATIVO.
 SEM_EXPLICACAO: o que sobrou. VEREDITO: uma ação (Corrigir na origem / Ajustar no Bling / Recontar / Recontar em unidades / Bateu).
 
-CLI: venv/bin/python investigar_routes.py --sku <SKU> | --devolucoes [--ver] | --todas [--completo] | --relatorio | --balancar [--fazer] [--sku X]
+CLI: venv/bin/python investigar_routes.py --sku <SKU> | --devolucoes [--ver] | --todas [--completo] | --relatorio | --balancar [--fazer] [--confiar] [--sku X]
 
 Rotas (prefixo do blueprint /api):
   GET  /inventario/laudos                         laudos (abertas por padrão; ?status=todas)
@@ -1907,7 +1907,7 @@ def _veredito(dif, explicado, achados, recont, bling_certo=None):
 BALANCO_PERMITIDOS = {"SEM_EXPLICACAO", "BALANCO", "RECONTAGEM", "BLING_NEGATIVO", "FULL_ML", "FULL_NEGATIVO", "PENDENCIA_ANTES_BALANCO"}
 
 
-def _candidatos_balanco(c):
+def _candidatos_balanco(c, confiar=False):
     """Divergências abertas cujo último laudo (pronto, com veredito) diz AJUSTAR_BLING e não achou registro nenhum.
     -> [{did, sku, nome, contado, bling, laudo_id, motivo}] — 'motivo' preenchido = NÃO entra (e por quê)."""
     rows = c.execute("""SELECT d.id, d.sku, d.sku_key, d.nome, d.contado, d.separados, d.bling, d.criado_em, d.bling_msg,
@@ -1937,8 +1937,8 @@ def _candidatos_balanco(c):
             it["motivo"] = "sem laudo pronto" + (" (ainda na fila do lote)" if it["na_fila"] else "")
         elif not ver:
             it["motivo"] = "laudo antigo (sem veredito): rode de novo"
-        elif ver.get("acao") != "AJUSTAR_BLING":
-            it["motivo"] = f"veredito é {ver.get('rotulo') or ver.get('acao')}"
+        elif ver.get("acao") != "AJUSTAR_BLING" and not (confiar and ver.get("acao") == "RECONTAR"):
+            it["motivo"] = f"veredito é {ver.get('rotulo') or ver.get('acao')}" + (" (entra com --confiar)" if ver.get("acao") == "RECONTAR" else "")
         elif tipos - BALANCO_PERMITIDOS:
             it["motivo"] = "laudo achou registros: " + ", ".join(sorted(tipos - BALANCO_PERMITIDOS))
         elif r["bling"] is None:
@@ -2005,9 +2005,12 @@ def _balancar(it, fazer):
     return res
 
 
-def balancar_tudo(fazer=False, so_sku=None):
-    """CLI --balancar [--fazer] [--sku X]: lista (ou aplica) o balanço nos laudos que não acharam nada."""
-    cands = _sessao(_candidatos_balanco, padrao=[])
+def balancar_tudo(fazer=False, so_sku=None, confiar=False):
+    """CLI --balancar [--fazer] [--confiar] [--sku X]: lista (ou aplica) o balanço nos laudos que não acharam nada.
+    --confiar (Biel 07/12: "o último número é o final e já era"): entra também o veredito 'Recontar' sem registro nenhum —
+    a última contagem vale, mesmo sem recontagem ou com as duas contagens diferentes. 'Recontar em unidades' (caixa x unidade)
+    continua de fora."""
+    cands = _sessao(_candidatos_balanco, confiar, padrao=[])
     if so_sku:
         cands = [x for x in cands if _key(x["sku"]) == _key(so_sku)]
     entram = [x for x in cands if not x["motivo"]]
@@ -2034,7 +2037,7 @@ def balancar_tudo(fazer=False, so_sku=None):
     if fazer:
         print(f"Balanços feitos no Bling: {feitos}" + (f" · não deu em {erros}" if erros else "") + ". As divergências ficaram 'substituída' (decidido por ROBO).")
     else:
-        print(f"Para aplicar de verdade: venv/bin/python investigar_routes.py --balancar --fazer" + (f" --sku {so_sku}" if so_sku else ""))
+        print(f"Para aplicar de verdade: venv/bin/python investigar_routes.py --balancar --fazer" + (" --confiar" if confiar else "") + (f" --sku {so_sku}" if so_sku else ""))
     return feitos
 
 
@@ -2526,7 +2529,7 @@ if __name__ == "__main__":                                 # python investigar_r
         sys.path.insert(0, BASE_DIR)
         _tabelas()
         so = sys.argv[sys.argv.index("--sku") + 1] if "--sku" in sys.argv else None
-        balancar_tudo(fazer="--fazer" in sys.argv, so_sku=so)
+        balancar_tudo(fazer="--fazer" in sys.argv, so_sku=so, confiar="--confiar" in sys.argv)
     elif len(sys.argv) >= 2 and sys.argv[1] == "--todas":
         # Biel 07/12: "--todas --completo" = investigação COMPLETA em todos (devoluções no ML, histórico do Full e correção
         # automática), maior diferença primeiro. Sem --completo: rodada leve (só aponta, sem ML), como antes.
