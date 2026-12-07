@@ -150,6 +150,31 @@ def mostrar(row):
             if a.get("msg"):
                 print(c(quebra(a["msg"], "     ", "     "), CINZA))
 
+    conf = fo.get("conferido") or {}
+    if conf.get("fontes"):
+        secao("O QUE O ROBÔ CONFERIU (registros lidos na janela)")
+        for f in conf["fontes"]:
+            nn = int(f.get("n") or 0)
+            mov = ""
+            if f.get("entrou"):
+                mov += c(f"  +{float(f['entrou']):g}", VERDE)
+            if f.get("saiu"):
+                mov += c(f"  -{float(f['saiu']):g}", VERM)
+            det = c(f"  · {f['detalhe']}", CINZA) if f.get("detalhe") else ""
+            print(f"   {c('•' if nn else '○', NEG, BRANCO if nn else CINZA)} {f['fonte']:<34} " + (c(f"{nn:>3} registro(s)", NEG) if nn else c("  0 (nenhum registro)", CINZA)) + mov + det)
+        fj = conf.get("fora_da_janela") or {}
+        if fj:
+            print(c("   fora da janela (antes do balanço, não entram): " + ", ".join(f"{v} {k}" for k, v in fj.items()), CINZA))
+        lt = conf.get("linha_do_tempo") or []
+        if lt:
+            secao(f"LINHA DO TEMPO ({conf.get('linha_n', len(lt))} movimentos)")
+            FONTE = {"bling": "Bling", "wms_pedido": "Pedido", "wms_full": "Full", "wms_nf_entrada": "NF entrada", "wms_devolucao": "Devolução",
+                     "ml_devolucao": "ML", "wms_nao_achado": "Não achei"}
+            for l in lt:
+                q = float(l.get("qtd") or 0)
+                qs = c(f"{q:+g}", NEG, VERDE if q > 0 else VERM) if q else c("  ·", CINZA)
+                print(f"   {l.get('em', ''):<12} {FONTE.get(l.get('fonte'), l.get('fonte')):<11} {qs:>14}  {l.get('o_que', '')}" + (c(f"  {l['obs']}", CINZA) if l.get("obs") else ""))
+
     hist = fo.get("historico_devolucoes") or []
     if hist:
         secao(f"DEVOLUÇÕES DESTE PRODUTO ({len(hist)})")

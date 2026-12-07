@@ -1735,6 +1735,13 @@ def investigar(sku, divergencia_id=None, leve=False):
     if any(fora.values()):
         fontes["fora_da_janela"] = {k: v for k, v in fora.items() if v}
 
+    # 13b) Biel 07/12: "tudo que for sensível ao estoque ele tem que pegar registros" e MOSTRAR no histórico — mesmo quando não
+    # virou achado. Resumo por fonte (quantos registros o robô leu na janela, inclusive zero) + linha do tempo única.
+    try:
+        fontes["conferido"] = _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes)
+    except Exception as e:
+        fontes["conferido"] = {"erro": f"{type(e).__name__}: {e}"[:150]}
+
     # 14) o que sobrou
     explicado, bruto = 0.0, 0.0
     if dif is not None:
@@ -1867,6 +1874,100 @@ def _veredito(dif, explicado, achados, recont, bling_certo=None):
     if abs(resto) <= 2:
         return v("RECONTAR", "baixa", f"Diferença pequena ({resto:+g}) sem registro.{antes} Reconte; se der o mesmo, 'Ajustar no Bling'.{dica}")
     return v("RECONTAR", "média", f"Nenhum registro explica {resto:+g}.{antes} Reconte antes de mexer no Bling (e procure saída sem bip ou produto em outro canto).{dica}")
+
+
+def _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes):
+    """Tudo que o robô LEU na janela, fonte por fonte, com quantidade (zero aparece como zero) e uma linha do tempo única.
+    Entra no laudo pro operador ver que ele olhou nota de entrada, Full, devolução, pedido, lançamento — não só o que virou achado."""
+    def hm(ts):
+        return datetime.fromtimestamp(int(ts), BRT).strftime("%d/%m %H:%M") if ts else "?"
+    linha, fts = [], []
+
+    # Bling: lançamentos (sem balanço) — entradas e saídas
+    e_ = sum(float(x.get("entrada") or 0) for _, x in lanc_jan)
+    s_ = sum(float(x.get("saida") or 0) for _, x in lanc_jan)
+    tipos = {}
+    for t, x in lanc_jan:
+        o = x.get("origem") or {}
+        tp = "manual" if _eh_manual(x) else str(o.get("tipo") or "?").lower()
+        tipos[tp] = tipos.get(tp, 0) + 1
+        q = float(x.get("entrada") or 0) - float(x.get("saida") or 0)
+        linha.append({"ts": t, "em": hm(t), "fonte": "bling", "o_que": (tp + (f" {o.get('numero')}" if o.get("numero") and tp != "manual" else "")
+                                                                        + ((" " + x["usuario"]) if x.get("usuario") else "")).strip(),
+                      "qtd": q, "obs": (x.get("obs") or "")[:60]})
+    fts.append({"fonte": "Lançamentos do Bling", "n": len(lanc_jan), "entrou": e_, "saiu": s_,
+                "detalhe": ", ".join(f"{v} {k}" for k, v in sorted(tipos.items(), key=lambda kv: -kv[1])) or None})
+
+    # WMS: pedidos expedidos
+    ped = [p for p in saidas.get("pedidos") or [] if na_jan(_ts(p.get("em")))]
+    full_ped = [p for p in ped if str(p.get("logistica") or "").lower() == "fulfillment"]
+    galp = [p for p in ped if p not in full_ped]
+    for p in galp:
+        t = _ts(p.get("em"))
+        linha.append({"ts": t, "em": hm(t), "fonte": "wms_pedido", "o_que": f"pedido {p.get('origem')} {p.get('pedido')}" + (f" (PV {p['pv']})" if p.get("pv") else ""),
+                      "qtd": -float(p.get("qtd") or 0)})
+    fts.append({"fonte": "Pedidos expedidos (WMS)", "n": len(galp), "saiu": sum(float(p.get("qtd") or 0) for p in galp),
+                "detalhe": (f"{len(full_ped)} do Full (não saem do galpão)" if full_ped else None)})
+
+    # WMS: remessas Full
+    rem = [r for r in remessas or [] if na_jan(r.get("ts"))]
+    for r in rem:
+        linha.append({"ts": r.get("ts"), "em": hm(r.get("ts")), "fonte": "wms_full", "o_que": f"remessa Full #{r['remessa']} {r.get('nome') or ''} ({r.get('status')})".strip(),
+                      "qtd": -float(r.get("unid") or 0)})
+    rf = fontes.get("remessas_full") or {}
+    fts.append({"fonte": "Remessas Full (WMS)", "n": len(rem), "saiu": sum(float(r.get("unid") or 0) for r in rem),
+                "detalhe": (f"{len(rf.get('sem_saida_no_bling') or [])} sem NF de saída no Bling" if rf.get("sem_saida_no_bling") else
+                            ("todas com saída no Bling" if rem else None))})
+
+    # WMS: notas de entrada (Recebimento)
+    rec = [r for r in ent.get("recebimento") or [] if na_jan(r.get("ts"))]
+    for r in rec:
+        linha.append({"ts": r.get("ts"), "em": hm(r.get("ts")), "fonte": "wms_nf_entrada",
+                      "o_que": f"NF {r['nf']} {r.get('fornecedor') or ''} (NF {r['qtd_nf']:g}, conferido {r['conferida']:g}, {r.get('status')})".strip(),
+                      "qtd": float(r.get("conferida") or 0)})
+    fts.append({"fonte": "Notas de entrada (Recebimento)", "n": len(rec), "entrou": sum(float(r.get("conferida") or 0) for r in rec),
+                "detalhe": (f"{sum(1 for r in rec if not r['entrada_feita'])} ainda sem entrada no Bling" if any(not r["entrada_feita"] for r in rec) else None)})
+
+    # WMS: devoluções
+    dev = [d for d in ent.get("devolucoes") or [] if na_jan(d.get("ts"))]
+    for d in dev:
+        st = f"{d.get('status')}" + (", bipada" if d.get("bipado") else ", não conferida") + (", sem NF" if d.get("sem_nf") else f", NF {d.get('nf')}")
+        linha.append({"ts": d.get("ts"), "em": hm(d.get("ts")), "fonte": "wms_devolucao", "o_que": f"devolução #{d['id']} venda {d.get('venda')} {d.get('loja') or ''} ({st})".strip(),
+                      "qtd": float(d.get("qtd") or 0) if d.get("bipado") else 0.0})
+    fts.append({"fonte": "Devoluções (WMS)", "n": len(dev), "entrou": sum(float(d.get("qtd") or 0) for d in dev if d.get("bipado")),
+                "detalhe": ", ".join(x for x in (
+                    f"{sum(1 for d in dev if d.get('bipado'))} conferida(s)" if dev else "",
+                    f"{sum(1 for d in dev if d.get('bipado') and d.get('sem_nf'))} sem NF" if any(d.get("bipado") and d.get("sem_nf") for d in dev) else "",
+                    f"{sum(1 for d in dev if not d.get('bipado'))} não conferida(s)" if any(not d.get("bipado") for d in dev) else "") if x) or None})
+
+    # ML: devoluções/reclamações que o WMS não tem
+    ml_sem = fontes.get("devolucoes_ml_sem_registro") or []
+    ml_nc = fontes.get("devolucoes_nao_conferidas") or []
+    fts.append({"fonte": "Devoluções no Mercado Livre", "n": len(ml_sem),
+                "detalhe": ("nenhuma fora do WMS" if not ml_sem else f"{len(ml_sem)} sem registro no WMS")
+                           + (f"; {len(ml_nc)} que o ML diz que chegou e ninguém conferiu" if ml_nc else "")})
+    for d in ml_sem:
+        t = _ts(d.get("em")) if d.get("em") else None
+        linha.append({"ts": t, "em": hm(t), "fonte": "ml_devolucao", "o_que": f"devolução no ML venda {d.get('venda') or d.get('order')} sem registro no WMS", "qtd": 0.0})
+
+    # WMS: não achado
+    na = [x for x in ent.get("nao_achado") or [] if na_jan(x.get("ts"))]
+    for x in na:
+        linha.append({"ts": x.get("ts"), "em": hm(x.get("ts")), "fonte": "wms_nao_achado", "o_que": f"não achado {x.get('por')} pedido {x.get('pedido')} ({x.get('status')})", "qtd": -float(x.get("qtd") or 0)})
+    fts.append({"fonte": "Relatos de 'não achei' (WMS)", "n": len(na), "saiu": sum(float(x.get("qtd") or 0) for x in na), "detalhe": None})
+
+    mlf = fontes.get("ml") or {}
+    if mlf:
+        fl = mlf.get("full")
+        try:
+            tot = sum(float((v or {}).get("total") or 0) for v in fl.values()) if isinstance(fl, dict) else float(fl or 0)
+            det = f"saldo no Full agora {tot:g}" if fl is not None else None
+        except Exception:
+            det = None
+        fts.append({"fonte": "Depósito Full (API do ML)", "n": int(mlf.get("operacoes_n") or 0), "detalhe": det or mlf.get("erro")})
+
+    linha = sorted((l for l in linha if l.get("ts")), key=lambda l: l["ts"])
+    return {"fontes": fts, "linha_do_tempo": linha[-80:], "linha_n": len(linha), "fora_da_janela": {k: v for k, v in (fora or {}).items() if v}}
 
 
 def _sugestao(achados, real_full, full_neg):
