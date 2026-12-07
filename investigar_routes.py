@@ -1999,7 +1999,7 @@ def _candidatos_balanco(c, confiar=False):
         it["veredito"] = (ver.get("texto") or "")[:160]
         it["veredito_acao"] = ver.get("acao")
         it["erro"] = it["contado"] - float(r["bling"] or 0) if r["bling"] is not None else None
-        it["achados"] = [(a.get("tipo"), float(a.get("qtd") or 0), (a.get("texto") or "")[:140]) for a in (j.get("achados") or [])]
+        it["achados"] = [(a.get("tipo"), float(a.get("qtd") or 0), (a.get("texto") or "")) for a in (j.get("achados") or [])]
         conf = ((j.get("fontes") or {}).get("conferido") or {})
         it["conferido"] = conf.get("fontes") or []
         it["janela"] = (j.get("fontes") or {}).get("janela") or {}
@@ -2168,6 +2168,7 @@ def pendentes(confiar=True):
             g = "outros"
         grupos[g].append(it)
     linhas = [f"DIVERGÊNCIAS DO INVENTÁRIO QUE O ROBÔ NÃO FECHOU SOZINHO — {datetime.now(BRT).strftime('%d/%m/%Y %H:%M')}", ""]
+    xl_linhas = []
     for g in ("corrigir", "olhar", "segurado", "unidade", "fila", "outros"):
         lst = grupos[g]
         if not lst:
@@ -2179,9 +2180,13 @@ def pendentes(confiar=True):
             exp = _explica(it.get("achados") or [])
             if exp:
                 linhas.append(f"    o que o robô achou: {exp}")
-            for t, q, txt in it.get("achados") or []:
-                if t in CAUSAS_CONCRETAS or t in ("DEVOLUCAO_NAO_CONFERIDA", "BAIXA_SEM_EXPEDICAO", "TRANSFERENCIA", "LANCAMENTO_MANUAL", "ESTORNO_APOS_BALANCO", "UNIDADE_ERRADA", "ENTRADA_SEM_CONFERENCIA"):
-                    linhas.append(f"    · {txt}")
+            dets = [txt for t, q, txt in it.get("achados") or []
+                    if t in CAUSAS_CONCRETAS or t in ("DEVOLUCAO_NAO_CONFERIDA", "BAIXA_SEM_EXPEDICAO", "TRANSFERENCIA", "LANCAMENTO_MANUAL", "ESTORNO_APOS_BALANCO", "UNIDADE_ERRADA", "ENTRADA_SEM_CONFERENCIA")]
+            for txt in dets:
+                linhas.append(f"    · {txt[:140]}")
+            xl_linhas.append({"grupo": g, "grupo_txt": ACAO_TXT[g].split(" (")[0].capitalize(), "nome": it["nome"], "sku": it["sku"], "contado": it["contado"],
+                              "bling": float(it["bling"]) if it.get("bling") is not None else None, "dif": it.get("erro") or 0.0, "achou": exp,
+                              "detalhes": dets, "robo": it.get("veredito") or ""})
             if it.get("veredito"):
                 linhas.append(f"    robô diz: {it['veredito']}")
             linhas.append("")
@@ -2193,6 +2198,15 @@ def pendentes(confiar=True):
     with open(arq, "w", encoding="utf-8") as f:
         f.write(txt)
     print(f"\nArquivo pro gerente: {arq}")
+    try:   # Biel 07/12: "monta um excel" — mesma coisa em planilha (abas Resumo / Ações / Produtos)
+        import pendentes_xlsx
+        xl = os.path.join(pasta, f"Divergencias pendentes {datetime.now(BRT).strftime('%d-%m-%Y %H%M')}.xlsx")
+        pendentes_xlsx.gerar(xl_linhas, xl)
+        print(f"Planilha: {xl}")
+    except ImportError as e:
+        print(f"(sem planilha: falta a biblioteca openpyxl — venv/bin/pip install openpyxl — {e})")
+    except Exception as e:
+        print(f"(planilha não saiu: {type(e).__name__}: {e})")
 
 
 def _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes, jan_ini=0, desde=None):
