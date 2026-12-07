@@ -22,7 +22,7 @@ Pistas (não entram na conta): BLING_NEGATIVO, BALANCO, LANCAMENTO_MANUAL, UNIDA
   CAUSAS_A_MAIS, *_SUSPEITA, LOTES_X_SALDO, KIT. Full (separado do galpão): FULL_ML, FULL_NEGATIVO.
 SEM_EXPLICACAO: o que sobrou. VEREDITO: uma ação (Corrigir na origem / Ajustar no Bling / Recontar / Recontar em unidades / Bateu).
 
-CLI: venv/bin/python investigar_routes.py --sku <SKU> | --todas [--completo] | --relatorio
+CLI: venv/bin/python investigar_routes.py --sku <SKU> | --devolucoes [--ver] | --todas [--completo] | --relatorio
 
 Rotas (prefixo do blueprint /api):
   GET  /inventario/laudos                         laudos (abertas por padrão; ?status=todas)
@@ -1798,6 +1798,95 @@ def _sugestao(achados, real_full, full_neg):
     return s
 
 
+# ─────────────────────────── varredura só de DEVOLUÇÕES (Biel 07/12: "foca em buscar devolução, o resto é balanço") ───────────────────────────
+NAO_PRATELEIRA = ("cancelada", "esperada", "armazem_ml", "assistencia")
+NUNCA_CHEGOU = ("not_delivered", "cancelled", "failed", "returned_to_sender", "lost", "stolen")
+
+
+def varrer_devolucoes(corrigir=True, so_sku=None):
+    """Passa em TODAS as divergências abertas olhando só devolução (rápido: sem histórico do Bling, sem Full):
+      - devolução do ML que voltou pro galpão e o WMS não registrou -> registra
+      - devolução conferida (bipada), produto bom, sem NF -> gera a NF de devolução
+      - devolução registrada e não conferida -> status do envio no ML (chegou / não chegou)
+    -> lista [{sku, nome, dif, ml_sem_registro, sem_nf, nao_conferidas, acoes}] só dos produtos com alguma devolução pendente."""
+    ml = _ml()
+    desde = int((datetime.now(BRT) - timedelta(days=DIAS)).timestamp())
+    with db_session() as c:
+        q = "SELECT id, sku, nome, contado, bling, separados FROM inv_divergencia WHERE status='aberta'"
+        divs = [dict(r) for r in c.execute(q).fetchall()]
+    if so_sku:
+        divs = [d for d in divs if _kz(d["sku"]) == _kz(so_sku)]
+    out = []
+    for i, d in enumerate(divs, 1):
+        sku = d["sku"]
+        dif = float(d["contado"] or 0) + float(d["separados"] or 0) - float(d["bling"] or 0) if d.get("bling") is not None else None
+        saidas = _sessao(_wms_saidas, sku, desde, padrao={"pedidos": []})
+        ent = _sessao(_wms_entradas, sku, desde, padrao={"devolucoes": [], "recebimento": [], "nao_achado": []})
+        ml_sem, aviso = _devolucoes_ml(ml, sku, saidas["pedidos"], ent)
+        cand = [x for x in ent["devolucoes"] if x["sem_nf"] and str(x.get("status") or "") not in NAO_PRATELEIRA
+                and x.get("volta_estoque") in (None, 1, True, "1")]
+        sem_nf = [x for x in cand if x.get("bipado")]
+        nao_conf = [x for x in cand if not x.get("bipado")]
+        for x in nao_conf:
+            st = None
+            if ml and x.get("claim"):
+                try:
+                    st = (_ml_retorno(ml, str(x["claim"])) or {}).get("status")
+                except _CotaML:
+                    pass
+            x["envio_ml"] = st or x.get("ml_envio")
+        if not (ml_sem or sem_nf or nao_conf):
+            continue
+        acoes = _corrigir_devolucoes(sku, ml_sem, sem_nf) if corrigir and (ml_sem or sem_nf) else []
+        out.append({"sku": sku, "nome": d["nome"], "div": d["id"], "dif": dif, "aviso": aviso,
+                    "ml_sem_registro": ml_sem, "sem_nf": sem_nf, "nao_conferidas": nao_conf, "acoes": acoes})
+        print(f"  [{i}/{len(divs)}] {sku}: {len(ml_sem)} do ML fora do WMS, {len(sem_nf)} conferida(s) sem NF, {len(nao_conf)} não conferida(s)", flush=True)
+    return out, len(divs)
+
+
+def _mostrar_devolucoes(achou, total, corrigir):
+    def q(lst):
+        return sum(float(x.get("qtd") or 0) for x in lst)
+    print("")
+    print(f"DEVOLUÇÕES — {total} divergência(s) olhada(s), {len(achou)} com devolução pendente" + ("" if corrigir else " (só olhando, sem corrigir)"))
+    print("=" * 100)
+    nf_ok = reg_ok = 0
+    para_op = []
+    for a in sorted(achou, key=lambda x: -abs(x["dif"] or 0)):
+        print(f"\n{str(a['nome'])[:60]}  (SKU {a['sku']}, diferença {a['dif']:+g})" if a["dif"] is not None else f"\n{a['nome']} (SKU {a['sku']})")
+        for x in a["ml_sem_registro"]:
+            print(f"   ML fora do WMS : venda {x['venda']} ({x['em']}, {x['qtd']:g} un.) — a caixa voltou e ninguém registrou")
+        for x in a["sem_nf"]:
+            print(f"   Sem NF         : devolução #{x['id']} venda {x['venda']} ({x['qtd']:g} un., conferida)")
+        for x in a["nao_conferidas"]:
+            st = str(x.get("envio_ml") or "")
+            msg = ("o ML diz que CHEGOU: procurar a caixa e conferir" if st == "delivered" else
+                   "o ML diz que NÃO CHEGOU: não está no galpão (fechar no WMS)" if st in NUNCA_CHEGOU else f"envio {st or '?'}")
+            print(f"   Não conferida  : devolução #{x['id']} venda {x['venda']} ({x['qtd']:g} un.) — {msg}")
+            if st == "delivered":
+                para_op.append(f"{a['sku']} venda {x['venda']}: procurar a caixa e conferir na prancheta")
+        for ac in a["acoes"]:
+            print(f"   {'FEITO' if ac['ok'] else 'NÃO DEU'}: {ac['o_que']}" + (f" — NF {ac['nf']}" if ac.get("nf") else "")
+                  + (f" — {ac['msg']}" if ac["msg"] and not ac["ok"] else ""))
+            if ac["ok"]:
+                nf_ok += ac["o_que"].startswith("gerar")
+                reg_ok += ac["o_que"].startswith("registrar")
+            else:
+                para_op.append(f"{a['sku']} venda {ac.get('venda')}: {ac['msg']}")
+        if a.get("aviso"):
+            print(f"   aviso: {a['aviso']}")
+    print("\n" + "=" * 100)
+    print(f"Resumo: {sum(len(a['ml_sem_registro']) for a in achou)} devolução(ões) do ML fora do WMS ({q([x for a in achou for x in a['ml_sem_registro']]):g} un.) | "
+          f"{sum(len(a['sem_nf']) for a in achou)} conferida(s) sem NF | {sum(len(a['nao_conferidas']) for a in achou)} não conferida(s)")
+    if corrigir:
+        print(f"O robô fez: {nf_ok} NF(s) de devolução gerada(s), {reg_ok} devolução(ões) registrada(s) no WMS.")
+    if para_op:
+        print("\nPARA O OPERADOR:")
+        for x in para_op:
+            print(f"  - {x}")
+    print("\nO resto das divergências (sem devolução pendente) é balanço.")
+
+
 # ─────────────────────────── varredura Full negativo ───────────────────────────
 def _catalogo_saldos(forcar=False):
     """Todos os produtos simples ativos do Bling com saldo por depósito (cache 6 h): [{sku, nome, id, saldos{dep_id: n}}]."""
@@ -2003,6 +2092,15 @@ if __name__ == "__main__":                                 # python investigar_r
         j = json.loads(r["laudo"]) if r and r["laudo"] else {}
         j.pop("fontes", None)
         print(json.dumps({"status": r["status"] if r else None, "erro": r["erro"] if r else None, **j}, ensure_ascii=False, indent=1, default=str))
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--devolucoes":
+        # Biel 07/12: só devolução em todas as divergências; corrige o que der. --ver = só olha, não corrige. --sku X = um produto só
+        sys.path.insert(0, BASE_DIR)
+        _tabelas()
+        corr = "--ver" not in sys.argv
+        so = sys.argv[sys.argv.index("--sku") + 1] if "--sku" in sys.argv else None
+        print("[DEVOLUÇÕES] olhando todas as divergências abertas (ML + devoluções do WMS)" + ("" if corr else ", sem corrigir") + "…", flush=True)
+        _achou, _tot = varrer_devolucoes(corrigir=corr, so_sku=so)
+        _mostrar_devolucoes(_achou, _tot, corr)
     elif len(sys.argv) >= 2 and sys.argv[1] == "--todas":
         # Biel 07/12: "--todas --completo" = investigação COMPLETA em todos (devoluções no ML, histórico do Full e correção
         # automática), maior diferença primeiro. Sem --completo: rodada leve (só aponta, sem ML), como antes.
