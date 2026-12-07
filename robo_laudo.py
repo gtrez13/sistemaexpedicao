@@ -197,7 +197,7 @@ def main():
         if antigos and "--antigos" not in sys.argv:
             print(c(f"\n {antigos} produto(s) só com laudo antigo (lógica de antes de 07/12): somem daqui quando o lote novo passar por eles.", CINZA))
         with db_session() as cx:
-            st = {x["status"]: int(x["n"]) for x in cx.execute("SELECT status, COUNT(*) AS n FROM inv_laudo WHERE pedido_por='LOTE' GROUP BY status").fetchall()}
+            st = {x["status"]: int(x["n"]) for x in cx.execute("SELECT status, COUNT(*) AS n FROM inv_laudo WHERE pedido_por LIKE 'LOTE%' AND status IN ('fila','rodando') GROUP BY status").fetchall()}
         if st.get("fila") or st.get("rodando"):
             print(c(f" Lote em andamento: {st.get('fila', 0)} na fila, {st.get('rodando', 0)} rodando.", AMAR))
         print()

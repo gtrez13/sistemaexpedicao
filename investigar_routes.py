@@ -22,7 +22,7 @@ Pistas (não entram na conta): BLING_NEGATIVO, BALANCO, LANCAMENTO_MANUAL, UNIDA
   CAUSAS_A_MAIS, *_SUSPEITA, LOTES_X_SALDO, KIT. Full (separado do galpão): FULL_ML, FULL_NEGATIVO.
 SEM_EXPLICACAO: o que sobrou. VEREDITO: uma ação (Corrigir na origem / Ajustar no Bling / Recontar / Recontar em unidades / Bateu).
 
-CLI: venv/bin/python investigar_routes.py --sku <SKU> | --todas | --relatorio
+CLI: venv/bin/python investigar_routes.py --sku <SKU> | --todas [--completo] | --relatorio
 
 Rotas (prefixo do blueprint /api):
   GET  /inventario/laudos                         laudos (abertas por padrão; ?status=todas)
@@ -172,7 +172,7 @@ def _worker():
                 _enfileirar_divergencias_abertas()
             with db_session() as c:
                 # pedido na tela (botão Investigar) passa na frente da rodada em lote
-                r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY CASE WHEN pedido_por='LOTE' THEN 1 ELSE 0 END, criado_em, id LIMIT 1").fetchone()
+                r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY CASE WHEN pedido_por LIKE 'LOTE%' THEN 1 ELSE 0 END, criado_em, id LIMIT 1").fetchone()
                 if r:
                     c.execute("UPDATE inv_laudo SET status='rodando', comecou_em=? WHERE id=?", (_agora(), r["id"]))
                 # investigação travada há mais de 20 min (processo morreu): volta para a fila uma vez
@@ -1922,6 +1922,10 @@ if __name__ == "__main__":                                 # python investigar_r
         j.pop("fontes", None)
         print(json.dumps({"status": r["status"] if r else None, "erro": r["erro"] if r else None, **j}, ensure_ascii=False, indent=1, default=str))
     elif len(sys.argv) >= 2 and sys.argv[1] == "--todas":
+        # Biel 07/12: "--todas --completo" = investigação COMPLETA em todos (devoluções no ML, histórico do Full e correção
+        # automática), maior diferença primeiro. Sem --completo: rodada leve (só aponta, sem ML), como antes.
+        completo = "--completo" in sys.argv
+        marca = "LOTE_COMPLETO" if completo else "LOTE"
         # Biel 04/12: "põe pra rodar todos os produtos". Enfileira um laudo para cada divergência aberta (o worker do WMS roda um
         # atrás do outro, cada um num processo separado). Em lote: sem histórico de operações do Full (cota do ML).
         sys.path.insert(0, BASE_DIR)
@@ -1929,7 +1933,11 @@ if __name__ == "__main__":                                 # python investigar_r
         n = pulou = 0
         with db_session() as c:
             zerado = 0
-            for r in c.execute("SELECT id, sku, nome, contado FROM inv_divergencia WHERE status='aberta' ORDER BY ABS(contado - COALESCE(bling, contado))").fetchall():
+            if completo:   # o que ainda estava na fila da rodada leve vira completo
+                c.execute("UPDATE inv_laudo SET pedido_por='LOTE_COMPLETO' WHERE status='fila' AND pedido_por='LOTE'")
+            ordem = "DESC" if completo else "ASC"
+            for r in c.execute("SELECT id, sku, nome, contado FROM inv_divergencia WHERE status='aberta' "
+                               f"ORDER BY ABS(contado - COALESCE(bling, contado)) {ordem}").fetchall():
                 if c.execute("SELECT 1 FROM inv_laudo WHERE divergencia_id=? AND status IN ('fila','rodando')", (r["id"],)).fetchone():
                     pulou += 1
                     continue
@@ -1939,10 +1947,11 @@ if __name__ == "__main__":                                 # python investigar_r
                     zerado += 1
                     continue
                 _ins(c, "INSERT INTO inv_laudo (divergencia_id, sku, sku_key, nome, status, pedido_por, criado_em) VALUES (?,?,?,?,?,?,?)",
-                     (r["id"], r["sku"], _key(r["sku"]), r["nome"], "fila", "LOTE", _agora()))
+                     (r["id"], r["sku"], _key(r["sku"]), r["nome"], "fila", marca, _agora()))
                 n += 1
         print(f"[INVESTIGA] {n} divergência(s) na fila ({pulou} já estavam; {zerado} esperando recontagem, ficaram de fora). "
-              "O WMS roda uma atrás da outra (~1 a 2 min cada).", flush=True)
+              + ("COMPLETO: devoluções no ML, Full e correção automática; maior diferença primeiro (~1 a 2 min cada)." if completo
+                 else "Leve: só aponta, sem ML (~15 s cada)."), flush=True)
         print(f"            Ver o andamento / a lista: venv/bin/python investigar_routes.py --relatorio", flush=True)
     elif len(sys.argv) >= 2 and sys.argv[1] == "--relatorio":
         sys.path.insert(0, BASE_DIR)
@@ -1950,7 +1959,7 @@ if __name__ == "__main__":                                 # python investigar_r
         import csv
         with db_session() as c:
             st = {r["status"]: int(r["n"]) for r in c.execute(
-                "SELECT status, COUNT(*) AS n FROM inv_laudo WHERE pedido_por='LOTE' GROUP BY status").fetchall()}
+                "SELECT status, COUNT(*) AS n FROM inv_laudo WHERE pedido_por LIKE 'LOTE%' AND criado_em >= ? GROUP BY status", (_agora() - 2 * 86400,)).fetchall()}
             rows = c.execute("""SELECT d.id, d.sku, d.nome, d.contado, d.separados, d.bling, d.contado_por, l.status AS lst, l.resumo, l.laudo, l.erro
                                   FROM inv_divergencia d
                                   LEFT JOIN inv_laudo l ON l.id = (SELECT MAX(id) FROM inv_laudo x WHERE x.divergencia_id = d.id)
