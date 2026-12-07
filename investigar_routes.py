@@ -477,13 +477,51 @@ def _qtd_no_pedido(bs, numero, sku, pid):
         if len(lst) != 1:
             return None
         d = (bs._get(f"/pedidos/vendas/{lst[0]['id']}").json() or {}).get("data") or {}
-        q = 0.0
+        if not d.get("itens"):
+            return None
+        q, achou, duvida = 0.0, False, False
         for it in d.get("itens") or []:
-            if str(it.get("codigo") or "").lower() == sku.lower() or str((it.get("produto") or {}).get("id") or "") == str(pid):
+            ipid = str((it.get("produto") or {}).get("id") or "")
+            if str(it.get("codigo") or "").lower() == sku.lower() or ipid == str(pid):
                 q += float(it.get("quantidade") or 0)
-        return q if d.get("itens") else None
+                achou = True
+                continue
+            # 07/12 (Espéculos/Sondas/Pisseta): o pedido vende um KIT que tem este produto dentro. O Bling baixa
+            # qtd do kit x qtd do componente; antes o robô contava 0 aqui e acusava "baixou em dobro" o pedido inteiro.
+            comps = _componentes(bs, ipid) if ipid else {}
+            if comps is None:
+                duvida = True
+            elif str(pid) in comps:
+                q += float(it.get("quantidade") or 0) * comps[str(pid)]
+                achou = True
+        if not achou:
+            return None          # o produto nem aparece no pedido (nem dentro de kit): não dá pra afirmar nada
+        return None if duvida and q == 0 else q
     except Exception:
         return None
+
+
+_ESTR = {}
+
+
+def _componentes(bs, prod_id):
+    """{id do componente: qtd} se o produto é kit/estrutura no Bling; {} se não é; None se o Bling não respondeu."""
+    if prod_id in _ESTR:
+        return _ESTR[prod_id]
+    out = {}
+    try:
+        d = (bs._get(f"/produtos/{int(prod_id)}").json() or {}).get("data") or {}
+        if not d:
+            out = None
+        elif str(d.get("formato") or "S").upper() == "E":
+            for cmp_ in ((d.get("estrutura") or {}).get("componentes") or []):
+                pr = cmp_.get("produto") or {}
+                if pr.get("id"):
+                    out[str(pr["id"])] = float(cmp_.get("quantidade") or 1)
+    except Exception:
+        out = None
+    _ESTR[prod_id] = out
+    return out
 
 
 def _origem(x):
@@ -1577,7 +1615,19 @@ def investigar(sku, divergencia_id=None, leve=False):
             elif a["tipo"] == "NAO_ACHADO" and dif > 0:
                 bruto += min(a["qtd"], max(0.0, dif - bruto))
         explicado = bruto
-        if bruto and dif and (bruto > 0) == (dif > 0) and abs(bruto) > abs(dif) + 0.5:
+        if bruto and dif and (bruto > 0) != (dif > 0):
+            # 07/12 (Sonda Aspiração Nº10: dif -48, causas +1200): causa no sentido CONTRÁRIO não explica a diferença
+            achados.append({"tipo": "CAUSAS_CONTRARIAS", "qtd": bruto, "grave": False,
+                            "texto": f"As causas encontradas ({bruto:+g}) vão no sentido CONTRÁRIO da diferença ({dif:+g}): não explicam a contagem. "
+                                     "Confira cada uma, mas a diferença continua sem explicação."})
+            explicado = 0.0
+        elif bruto and dif and abs(bruto) > 2 * abs(dif) + 5:
+            # 07/12 (Sonda Asp. Nº8: dif +200, 'baixa em dobro' +8000): causa muito maior que a diferença não é confiável
+            achados.append({"tipo": "CAUSAS_A_MAIS", "qtd": bruto - dif, "grave": False, "desproporcional": True,
+                            "texto": f"As causas encontradas somam {bruto:+g}, muito mais que a diferença ({dif:+g}): provavelmente não são a causa "
+                                     "(ex.: venda de kit contada como baixa em dobro). A diferença fica sem explicação até conferir."})
+            explicado = 0.0
+        elif bruto and dif and (bruto > 0) == (dif > 0) and abs(bruto) > abs(dif) + 0.5:
             # 07/12: as causas somam MAIS que a diferença -> parte já foi corrigida (ou algo compensou). Não inventa sobra ao contrário.
             achados.append({"tipo": "CAUSAS_A_MAIS", "qtd": bruto - dif, "grave": False,
                             "texto": f"As causas encontradas somam {bruto:+g}, mais que a diferença ({dif:+g}): parte delas já foi corrigida ou outra coisa "
@@ -1596,7 +1646,7 @@ def investigar(sku, divergencia_id=None, leve=False):
                                          f"(desde {fontes['janela']['de'][:10]}): pode ser saída sem bip (retirada manual, amostra, quebra) ou contagem errada."})
     # Principal = a causa da diferença do galpão; pistas e o Full (separado) vão pro fim.
     LOCAL = ORIGEM | DOBRO | {"SEM_EXPLICACAO"}
-    ORDEM_FIM = {"DEVOLUCAO_NAO_CONFERIDA": -8, "UNIDADE_ERRADA": -7, "RECONTAGEM": -6, "CAUSAS_A_MAIS": -5, "BLING_NEGATIVO": -4, "BAIXA_SEM_EXPEDICAO": -4, "ENTRADA_SEM_CONFERENCIA": -4, "TRANSFERENCIA": -3, "LANCAMENTO_MANUAL": -2, "BALANCO": -1,
+    ORDEM_FIM = {"DEVOLUCAO_NAO_CONFERIDA": -8, "UNIDADE_ERRADA": -7, "RECONTAGEM": -6, "CAUSAS_A_MAIS": -5, "BLING_NEGATIVO": -4, "CAUSAS_CONTRARIAS": -5, "BAIXA_SEM_EXPEDICAO": -4, "ENTRADA_SEM_CONFERENCIA": -4, "TRANSFERENCIA": -3, "LANCAMENTO_MANUAL": -2, "BALANCO": -1,
                  "BAIXA_DUPLICADA_SUSPEITA": 0, "ENTRADA_DUPLICADA_SUSPEITA": 0, "LOTES_X_SALDO": 1, "KIT": 2, "FULL_ML": 3, "FULL_NEGATIVO": 4}
     achados.sort(key=lambda a: (0, 0 if a["tipo"].startswith("DEVOLUCAO") else 1, -abs(float(a.get("qtd") or 0))) if a["tipo"] in ORIGEM | DOBRO
                  else (1, 0) if a["tipo"] == "SEM_EXPLICACAO" else (2, ORDEM_FIM.get(a["tipo"], 0)))
@@ -1605,7 +1655,8 @@ def investigar(sku, divergencia_id=None, leve=False):
             if a["tipo"] == "FULL_NEGATIVO":
                 a["texto"] += f" Estoque real no Full pelo Mercado Livre: {real_full:g}."
     graves = [a for a in achados if a["tipo"] in LOCAL]
-    bling_certo = (bling_local + sum(float(a.get("qtd") or 0) for a in achados if a["tipo"] in ORIGEM | DOBRO)) if dif is not None else None
+    ruim = any(a["tipo"] == "CAUSAS_CONTRARIAS" or a.get("desproporcional") for a in achados)
+    bling_certo = (bling_local + sum(float(a.get("qtd") or 0) for a in achados if a["tipo"] in ORIGEM | DOBRO)) if dif is not None and not ruim else None
     ver = _veredito(dif, explicado, achados, recont, bling_certo)
     if dif is None:
         resumo = f"{len(achados)} achado(s)" + (f"; principal: {graves[0]['tipo']}" if graves else "")
@@ -1635,6 +1686,8 @@ def _veredito(dif, explicado, achados, recont, bling_certo=None):
     if un and un.get("forte"):
         return v("RECONTAR_UNIDADE", "alta", un["curto"])
     causas = [a for a in achados if a["tipo"] in ORIGEM | DOBRO]
+    if "CAUSAS_CONTRARIAS" in t or (t.get("CAUSAS_A_MAIS") or {}).get("desproporcional"):
+        causas = []              # 07/12: causa contrária ou desproporcional não é causa — não manda "corrigir pela origem"
     lista = ", ".join(f"{CURTO[a['tipo']]} {float(a['qtd']):+g}" for a in causas)
     resto = dif - (explicado or 0)
     # 07/12 (Plug 293 x 3200): contagens que não batem entre si vêm antes de tudo — mas dizendo que número esperar

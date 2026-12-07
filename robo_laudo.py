@@ -42,7 +42,7 @@ ROTULO = {
     "VENDA_SEM_BAIXA": "Venda sem baixa", "REMESSA_FULL_SEM_NF": "Remessa Full sem NF", "RECEBIMENTO_SEM_ENTRADA": "Recebimento sem entrada",
     "NAO_ACHADO": "Não achado (Bling zerado)", "PEDIDO_CANCELADO_COM_BAIXA": "Pedido cancelado que baixou o Bling",
     "BAIXA_DUPLICADA": "Pedido baixou em dobro", "ENTRADA_DUPLICADA": "Nota entrou em dobro", "RECEBIMENTO_A_MENOS": "Nota entrou inteira e chegou menos", "ESTORNO_APOS_BALANCO": "Estorno de pedido depois do balanço",
-    "SEM_EXPLICACAO": "Sem explicação", "UNIDADE_ERRADA": "Caixa x unidade", "RECONTAGEM": "Recontagem", "CAUSAS_A_MAIS": "Causas somam mais que a diferença",
+    "SEM_EXPLICACAO": "Sem explicação", "UNIDADE_ERRADA": "Caixa x unidade", "RECONTAGEM": "Recontagem", "CAUSAS_A_MAIS": "Causas somam mais que a diferença", "CAUSAS_CONTRARIAS": "Causas no sentido contrário",
     "BLING_NEGATIVO": "Bling ficou negativo (pista)", "BALANCO": "Balanço manual (pista)", "LANCAMENTO_MANUAL": "Lançamento manual (pista)",
     "TRANSFERENCIA": "Transferência entre depósitos (pista)", "BAIXA_SEM_EXPEDICAO": "Baixa que o WMS não conhece (pista)",
     "ENTRADA_SEM_CONFERENCIA": "Entrada sem conferência (pista)", "BAIXA_DUPLICADA_SUSPEITA": "Pedido baixou mais de uma vez (conferir)",
