@@ -1905,7 +1905,8 @@ def _veredito(dif, explicado, achados, recont, bling_certo=None):
 # último número é o final e já era". Só entra quem o laudo mandou 'Ajustar no Bling' e cujos achados são apenas estes
 # (nenhuma causa concreta pra corrigir na origem, nada pra conferir antes):
 BALANCO_PERMITIDOS = {"SEM_EXPLICACAO", "BALANCO", "RECONTAGEM", "BLING_NEGATIVO", "FULL_ML", "FULL_NEGATIVO", "PENDENCIA_ANTES_BALANCO"}
-# Biel 07/12: "se der uma diferença maior que 10 itens, segura sem aplicar e mostra pra gente numa lista" (+ o histórico)
+# Biel 07/12: "se for 10 pra menos do que a gente contou não faz; se a gente contou 10 pra cima pode tacar pau": segura só
+# quando a contagem TIRA mais de BALANCO_MAX do Bling (falta no galpão). Sobra (contou mais) aplica em qualquer tamanho.
 BALANCO_MAX = float(os.environ.get("INV_BALANCO_MAX", "10") or 10)
 
 
@@ -1956,7 +1957,7 @@ def _candidatos_balanco(c, confiar=False):
         it["conferido"] = conf.get("fontes") or []
         it["janela"] = (j.get("fontes") or {}).get("janela") or {}
         it["laudo_em"] = str(j.get("em") or "")[:16].replace("T", " ")
-        if not it["motivo"] and it["erro"] is not None and abs(it["erro"]) > BALANCO_MAX and not it.get("forcar"):
+        if not it["motivo"] and it["erro"] is not None and it["erro"] < -BALANCO_MAX and not it.get("forcar"):
             it["segurar"] = True
         out.append(it)
     return out
@@ -2046,10 +2047,13 @@ def balancar_tudo(fazer=False, so_sku=None, confiar=False, forcar=False):
     seguros = [x for x in cands if not x["motivo"] and x.get("segurar")]
     ficam = [x for x in cands if x["motivo"]]
     nf = sum(1 for x in cands if x.get("na_fila"))
-    print(f"\n{'APLICANDO' if fazer else 'SIMULAÇÃO (nada escrito)'}: balanço automático — {len(entram)} entram, {len(seguros)} segurados (diferença > {BALANCO_MAX:g}), {len(ficam)} ficam de fora"
+    print(f"\n{'APLICANDO' if fazer else 'SIMULAÇÃO (nada escrito)'}: balanço automático — {len(entram)} entram, {len(seguros)} segurados (tiram mais de {BALANCO_MAX:g} do Bling), {len(ficam)} ficam de fora"
           + (f" ({nf} ainda com laudo novo na fila do lote: rode de novo quando o lote acabar)" if nf else "") + "\n", flush=True)
     feitos, erros = 0, 0
     for it in entram:
+        if not fazer:   # simulação não consulta o Bling (lento, e o número de agora só importa na hora de aplicar)
+            print(f"  [  ok  ] #{it['did']:<5} {it['sku']:<16} {it['nome'][:40]:<40} contado {it['contado']:g} / Bling na contagem {float(it['bling']):g} / erro {it['erro']:+g}", flush=True)
+            continue
         try:
             r = _balancar(it, fazer)
         except Exception as e:
@@ -2060,7 +2064,7 @@ def balancar_tudo(fazer=False, so_sku=None, confiar=False, forcar=False):
         print(f"  [{tag}] #{it['did']:<5} {it['sku']:<16} {it['nome'][:40]:<40} contado {it['contado']:g} / Bling na contagem {float(it['bling']):g}"
               + (f" / agora {r['antes']:g} -> fica {r['fica']:g}" if r.get("antes") is not None else "") + f"   {r['msg']}", flush=True)
     if seguros:
-        print(f"\nSEGURADOS — diferença maior que {BALANCO_MAX:g}, o robô NÃO mexe; decidam vocês ({len(seguros)}):")
+        print(f"\nSEGURADOS — a contagem tira mais de {BALANCO_MAX:g} do Bling, o robô NÃO mexe; decidam vocês ({len(seguros)}):")
         for it in sorted(seguros, key=lambda x: -abs(x["erro"] or 0)):
             print(f"\n  #{it['did']:<5} {it['sku']:<16} {it['nome'][:50]}   contado {it['contado']:g} / Bling na contagem {float(it['bling']):g} / diferença {it['erro']:+g}")
             _mostrar_historico(it)
