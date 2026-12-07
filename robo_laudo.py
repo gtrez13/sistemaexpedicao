@@ -47,7 +47,7 @@ ROTULO = {
     "TRANSFERENCIA": "Transferência entre depósitos (pista)", "BAIXA_SEM_EXPEDICAO": "Baixa que o WMS não conhece (pista)",
     "ENTRADA_SEM_CONFERENCIA": "Entrada sem conferência (pista)", "BAIXA_DUPLICADA_SUSPEITA": "Pedido baixou mais de uma vez (conferir)",
     "ENTRADA_DUPLICADA_SUSPEITA": "Nota entrou mais de uma vez (conferir)", "LOTES_X_SALDO": "Lotes x saldo", "KIT": "Componente de kit",
-    "FULL_ML": "Full: ML x Bling", "FULL_NEGATIVO": "Full negativo no Bling",
+    "FULL_ML": "Full: ML x Bling", "FULL_NEGATIVO": "Full negativo no Bling", "PENDENCIA_ANTES_BALANCO": "Pendência de antes do balanço (só documento)",
 }
 CAUSA = {"DEVOLUCAO_ML_SEM_REGISTRO", "DEVOLUCAO_SEM_NF", "VENDA_SEM_BAIXA", "REMESSA_FULL_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO",
          "PEDIDO_CANCELADO_COM_BAIXA", "BAIXA_DUPLICADA", "ENTRADA_DUPLICADA", "RECEBIMENTO_A_MENOS", "ESTORNO_APOS_BALANCO"}
@@ -109,7 +109,8 @@ def mostrar(row):
         print(f" Diferença {c(n(dif), NEG, cor_dif)} ({txt})   ·   explicado pelo robô {c(n(j.get('explicado')), NEG)}")
     jan = fo.get("janela") or {}
     if jan:
-        print(c(f" Olhou de {jan.get('de', '')[:10]} até {jan.get('ate', '')[:10]} (corte: {jan.get('corte')})", CINZA))
+        print(c(f" Conta de {jan.get('de', '')[:10]} até {jan.get('ate', '')[:10]} (corte: {jan.get('corte')})"
+                + (f" · leu registros desde {jan['leu_desde']}" if jan.get("leu_desde") else ""), CINZA))
 
     print()
     caixa([c(f"VEREDITO: {ver.get('rotulo', '—').upper()}", NEG, cor) + c(f"   confiança {ver.get('nivel', '-')}", CINZA)],
@@ -161,17 +162,26 @@ def mostrar(row):
             if f.get("saiu"):
                 mov += c(f"  -{float(f['saiu']):g}", VERM)
             det = c(f"  · {f['detalhe']}", CINZA) if f.get("detalhe") else ""
-            print(f"   {c('•' if nn else '○', NEG, BRANCO if nn else CINZA)} {f['fonte']:<34} " + (c(f"{nn:>3} registro(s)", NEG) if nn else c("  0 (nenhum registro)", CINZA)) + mov + det)
+            ant = c(f"  (+{f['antes']} antes do balanço)", CINZA) if f.get("antes") else ""
+            print(f"   {c('•' if nn else '○', NEG, BRANCO if nn else CINZA)} {f['fonte']:<34} " + (c(f"{nn:>3} registro(s)", NEG) if nn else c("  0 (nenhum registro)", CINZA)) + mov + ant + det)
         fj = conf.get("fora_da_janela") or {}
         if fj:
             print(c("   fora da janela (antes do balanço, não entram): " + ", ".join(f"{v} {k}" for k, v in fj.items()), CINZA))
         lt = conf.get("linha_do_tempo") or []
         if lt:
-            secao(f"LINHA DO TEMPO ({conf.get('linha_n', len(lt))} movimentos)")
+            secao(f"LINHA DO TEMPO ({conf.get('linha_n', len(lt))} movimentos" + (f", {conf['antes_n']} antes do balanço" if conf.get("antes_n") else "") + ")")
             FONTE = {"bling": "Bling", "wms_pedido": "Pedido", "wms_full": "Full", "wms_nf_entrada": "NF entrada", "wms_devolucao": "Devolução",
                      "ml_devolucao": "ML", "wms_nao_achado": "Não achei"}
+            dentro = False
             for l in lt:
+                if not l.get("antes") and not dentro:
+                    dentro = True
+                    if conf.get("antes_n"):
+                        print(c(f"   ── balanço do Bling em {conf.get('balanco_em') or '?'}: daqui pra baixo entra na conta ──", AMAR))
                 q = float(l.get("qtd") or 0)
+                if l.get("antes"):
+                    print(c(f"   {l.get('em', ''):<12} {FONTE.get(l.get('fonte'), l.get('fonte')):<11} {(f'{q:+g}' if q else '·'):>5}  {l.get('o_que', '')}" + (f"  {l['obs']}" if l.get("obs") else ""), CINZA))
+                    continue
                 qs = c(f"{q:+g}", NEG, VERDE if q > 0 else VERM) if q else c("  ·", CINZA)
                 print(f"   {l.get('em', ''):<12} {FONTE.get(l.get('fonte'), l.get('fonte')):<11} {qs:>14}  {l.get('o_que', '')}" + (c(f"  {l['obs']}", CINZA) if l.get("obs") else ""))
 

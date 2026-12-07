@@ -22,7 +22,7 @@ Pistas (não entram na conta): BLING_NEGATIVO, BALANCO, LANCAMENTO_MANUAL, UNIDA
   CAUSAS_A_MAIS, *_SUSPEITA, LOTES_X_SALDO, KIT. Full (separado do galpão): FULL_ML, FULL_NEGATIVO.
 SEM_EXPLICACAO: o que sobrou. VEREDITO: uma ação (Corrigir na origem / Ajustar no Bling / Recontar / Recontar em unidades / Bateu).
 
-CLI: venv/bin/python investigar_routes.py --sku <SKU> | --devolucoes [--ver] | --todas [--completo] | --relatorio
+CLI: venv/bin/python investigar_routes.py --sku <SKU> | --devolucoes [--ver] | --todas [--completo] | --relatorio | --balancar [--fazer] [--sku X]
 
 Rotas (prefixo do blueprint /api):
   GET  /inventario/laudos                         laudos (abertas por padrão; ?status=todas)
@@ -60,6 +60,19 @@ except Exception:
 BRT = timezone(timedelta(hours=-3))
 LIGADO = (os.environ.get("INV_INVESTIGA", "1") or "1").strip() not in ("0", "false", "False")
 DIAS = int(os.environ.get("INV_INVESTIGA_DIAS", "180") or 180)
+
+
+def _desde():
+    """Desde quando o robô LÊ registros. Biel 07/12: "pegar desde o começo do ano, vai que" — INV_INVESTIGA_DESDE (AAAA-MM-DD)
+    ou 1º de janeiro do ano atual; nunca menos que INV_INVESTIGA_DIAS. (A CONTA continua a partir do último balanço do
+    Bling; o que é de antes aparece no histórico marcado 'antes do balanço'.)"""
+    d = (os.environ.get("INV_INVESTIGA_DESDE") or "").strip()
+    agora = datetime.now(BRT)
+    try:
+        ini = datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=BRT) if len(d) == 10 else agora.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    except Exception:
+        ini = agora.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    return min(ini, agora - timedelta(days=DIAS))
 INTERVALO = int(os.environ.get("INV_INVESTIGA_INTERVALO", "120") or 120)
 # Biel 03/12: a divergência fica na tela até o galpão procurar o produto; o robô só entra quando alguém clica "Investigar".
 AUTOFILA = (os.environ.get("INV_INVESTIGA_AUTOFILA", "0") or "0").strip() in ("1", "true", "True")
@@ -407,7 +420,7 @@ def _lancamentos_bling(pid, deposito, desde, bruto=False):
             hdr.setdefault("X-Requested-With", "XMLHttpRequest")
             hdr.setdefault("Accept", "application/json")
             for dep in ([deposito] if deposito else [""]):
-                for pag in range(1, 40):
+                for pag in range(1, 120):           # 07/12: lê desde o começo do ano (120 pág. x 20 = 2400 lançamentos)
                     url = (f"https://www.bling.com.br/Api/v3/estoques/list/lancamentos?criterio=ultimos&idProduto={pid}"
                            f"&idDeposito={dep}&pagina={pag}&dataIni=&dataFim=&tipoLancamento=&tipoOrigem=")
                     p1 = cap.get("pag1")
@@ -1183,7 +1196,7 @@ def _eh_manual(x):
 
 
 def investigar(sku, divergencia_id=None, leve=False):
-    desde = datetime.now(BRT) - timedelta(days=DIAS)
+    desde = _desde()
     bs = _bling()
     deps = _depositos(bs)
     local = _deposito_local()
@@ -1289,6 +1302,7 @@ def investigar(sku, divergencia_id=None, leve=False):
     def na_jan(ts):
         return ts is None or jan_ini < ts <= t_fim
     fontes["janela"] = {"de": datetime.fromtimestamp(jan_ini, BRT).strftime("%d/%m/%Y %H:%M"), "ate": datetime.fromtimestamp(t_fim, BRT).strftime("%d/%m/%Y %H:%M"),
+                        "leu_desde": desde.strftime("%d/%m/%Y"),
                         "corte": "último balanço do Bling" if t_bal else ("lançamentos mais antigos lidos" if lanc_ini else f"{DIAS} dias")}
     lanc_jan = [(t, x) for t, x in lanc_ts if t and jan_ini < t <= t_fim and not _eh_balanco(x)]
     fora = {"pedidos": 0, "devolucoes": 0, "recebimento": 0, "nao_achado": 0, "remessas": 0}
@@ -1738,7 +1752,17 @@ def investigar(sku, divergencia_id=None, leve=False):
     # 13b) Biel 07/12: "tudo que for sensível ao estoque ele tem que pegar registros" e MOSTRAR no histórico — mesmo quando não
     # virou achado. Resumo por fonte (quantos registros o robô leu na janela, inclusive zero) + linha do tempo única.
     try:
-        fontes["conferido"] = _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes)
+        lanc_todos = [(t, x) for t, x in lanc_ts if t and t <= t_fim and not _eh_balanco(x)]
+        fontes["conferido"] = _resumo_conferido(lanc_todos, saidas, remessas, ent, fora, na_jan, fontes, jan_ini, desde)
+        # pendência de ANTES do balanço: o balanço já pôs o estoque no lugar, mas o papel (NF) ficou faltando. Não entra na conta.
+        pend = [f"devolução #{d['id']} venda {d.get('venda')} conferida sem NF ({_dia(d['ts'])})"
+                for d in ent["devolucoes"] if d.get("bipado") and d["sem_nf"] and _na_prateleira(d) and d.get("ts") and d["ts"] <= jan_ini]
+        pend += [f"NF {r['nf']} {r.get('fornecedor') or ''} conferida ({r['conferida']:g}) sem entrada no Bling ({_dia(r['ts'])})".replace("  ", " ")
+                 for r in ent["recebimento"] if r["conferida"] > 0 and not r["entrada_feita"] and r.get("ts") and r["ts"] <= jan_ini]
+        if pend:
+            achados.append({"tipo": "PENDENCIA_ANTES_BALANCO", "qtd": 0, "grave": False,
+                            "texto": f"{len(pend)} pendência(s) de antes do último balanço ({_dia(jan_ini)}): " + "; ".join(pend[:6])
+                                     + ". O balanço já acertou o estoque; falta só o documento. Não mexa no saldo por causa disso."})
     except Exception as e:
         fontes["conferido"] = {"erro": f"{type(e).__name__}: {e}"[:150]}
 
@@ -1876,18 +1900,156 @@ def _veredito(dif, explicado, achados, recont, bling_certo=None):
     return v("RECONTAR", "média", f"Nenhum registro explica {resto:+g}.{antes} Reconte antes de mexer no Bling (e procure saída sem bip ou produto em outro canto).{dica}")
 
 
-def _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes):
+# ─────────────────────────── balanço automático: laudo "não achei nada" -> a contagem é o número final ───────────────────────────
+# Biel 07/12: "os produtos que ele já rodou e está com status de que não achou nada no histórico pode fazer balanço e o
+# último número é o final e já era". Só entra quem o laudo mandou 'Ajustar no Bling' e cujos achados são apenas estes
+# (nenhuma causa concreta pra corrigir na origem, nada pra conferir antes):
+BALANCO_PERMITIDOS = {"SEM_EXPLICACAO", "BALANCO", "RECONTAGEM", "BLING_NEGATIVO", "FULL_ML", "FULL_NEGATIVO", "PENDENCIA_ANTES_BALANCO"}
+
+
+def _candidatos_balanco(c):
+    """Divergências abertas cujo último laudo (pronto, com veredito) diz AJUSTAR_BLING e não achou registro nenhum.
+    -> [{did, sku, nome, contado, bling, laudo_id, motivo}] — 'motivo' preenchido = NÃO entra (e por quê)."""
+    rows = c.execute("""SELECT d.id, d.sku, d.sku_key, d.nome, d.contado, d.separados, d.bling, d.criado_em, d.bling_msg,
+                               l.id AS lid, l.status AS lst, l.laudo, l.terminou_em
+                          FROM inv_divergencia d
+                          LEFT JOIN inv_laudo l ON l.id = (SELECT MAX(id) FROM inv_laudo x WHERE x.divergencia_id = d.id)
+                         WHERE d.status = 'aberta' ORDER BY d.id""").fetchall()
+    out = []
+    for r in rows:
+        r = dict(r)
+        it = {"did": r["id"], "sku": r["sku"], "nome": r["nome"] or r["sku"], "contado": float(r["contado"] or 0), "separados": float(r["separados"] or 0),
+              "bling": r["bling"], "laudo_id": r["lid"], "motivo": None}
+        j = {}
+        try:
+            j = json.loads(r["laudo"]) if r["laudo"] else {}
+        except Exception:
+            pass
+        ver = (j.get("veredito") or {})
+        tipos = {a.get("tipo") for a in (j.get("achados") or [])}
+        ult = c.execute("SELECT MAX(em) AS em FROM inv_scan WHERE LTRIM(LOWER(sku_key),'0')=? AND COALESCE(descartado,0)=0",
+                        (str(r["sku_key"] or r["sku"]).strip().lower().lstrip("0"),)).fetchone()
+        ult = float(ult["em"] or 0) if ult else 0
+        if r["lst"] != "pronto" or not j:
+            it["motivo"] = "sem laudo pronto"
+        elif not ver:
+            it["motivo"] = "laudo antigo (sem veredito): rode de novo"
+        elif ver.get("acao") != "AJUSTAR_BLING":
+            it["motivo"] = f"veredito é {ver.get('rotulo') or ver.get('acao')}"
+        elif tipos - BALANCO_PERMITIDOS:
+            it["motivo"] = "laudo achou registros: " + ", ".join(sorted(tipos - BALANCO_PERMITIDOS))
+        elif r["bling"] is None:
+            it["motivo"] = "divergência sem o Bling da hora da contagem"
+        elif ult and r["terminou_em"] and ult > float(r["terminou_em"]):
+            it["motivo"] = "contaram de novo depois do laudo: rode o laudo de novo"
+        elif str(r.get("bling_msg") or "").startswith("ROBO: balanço em andamento"):
+            it["motivo"] = "balanço do robô ficou pela metade: confira o Bling e decida na tela"
+        it["veredito"] = (ver.get("texto") or "")[:160]
+        out.append(it)
+    return out
+
+
+def _balancar(it, fazer):
+    """Mesma conta do botão 'Ajustar no Bling' (tarefas_routes): erro = contado - Bling NA HORA DA CONTAGEM; fica = Bling AGORA + erro
+    (venda feita depois da contagem continua valendo). -> dict com antes/fica/depois/ok/msg."""
+    import naoachado_routes as NA
+    bs = _bling()
+    dep = NA._deposito()
+    pid = NA._produto_id(bs, it["sku"])
+    antes = NA._saldo_no_deposito(bs, pid, dep)
+    erro = it["contado"] - float(it["bling"])
+    fica = antes + erro
+    res = {"antes": antes, "erro": erro, "fica": fica, "ok": False, "msg": ""}
+    if abs(erro) < 1e-6:
+        res["msg"] = "contagem já bate com o Bling"
+        return res
+    if fica < 0:
+        res["msg"] = f"ficaria negativo ({fica:g}): Bling agora {antes:g}, erro da contagem {erro:+g}"
+        return res
+    if not fazer:
+        res["ok"] = True
+        res["msg"] = "simulação"
+        return res
+    if (os.environ.get("INV_BLING_ESCREVER", "1") or "1").strip().lower() in ("0", "false", "nao", "não", "off"):
+        res["msg"] = "escrever no Bling está desligado (INV_BLING_ESCREVER=0)"
+        return res
+    # trava antes de escrever no Bling: se o UPDATE final falhar, a divergência fica marcada e não entra de novo (não dobra)
+    try:
+        with db_session() as c:
+            c.execute("UPDATE inv_divergencia SET bling_msg=? WHERE id=? AND status='aberta'", (f"ROBO: balanço em andamento (laudo #{it['laudo_id']})", it["did"]))
+    except Exception as e:
+        res["msg"] = f"não consegui travar a divergência no banco ({type(e).__name__}): não escrevi no Bling"
+        return res
+    corpo = {"produto": {"id": pid}, "deposito": {"id": int(dep)}, "operacao": "B", "quantidade": fica,
+             "observacoes": (f"WMS inventário (robô): contado {it['contado']:g} vs Bling {float(it['bling']):g} na contagem (erro {erro:+g}); "
+                             f"Bling agora {antes:g} -> {fica:g}; laudo #{it['laudo_id']} sem registro que explique.")[:250]}
+    w = NA._bling_req(bs._post, "/estoques", json=corpo)
+    if w.status_code not in (200, 201):
+        res["msg"] = f"Bling recusou: HTTP {w.status_code} {w.text[:160]}" + (" (controle de lote: ajustar no Bling lote a lote)" if "lote" in w.text.lower() else "")
+        _sessao(lambda c: c.execute("UPDATE inv_divergencia SET bling_msg=? WHERE id=?", (res["msg"][:400], it["did"])))
+        return res
+    depois = NA._saldo_no_deposito(bs, pid, dep)
+    res["depois"] = depois
+    res["ok"] = abs(depois - fica) < 1e-6
+    res["msg"] = f"Bling {antes:g} -> {depois:g}" + ("" if res["ok"] else " (não ficou no valor pedido: confira no Bling)")
+    agora = _agora()
+    try:
+        with db_session() as c:
+            c.execute("UPDATE inv_divergencia SET status=?, valor=?, decidido_por='ROBO', decidido_em=?, bling_msg=? WHERE id=?",
+                      ("substituida" if res["ok"] else "aberta", fica, agora, res["msg"][:400], it["did"]))
+    except Exception as e:
+        res["msg"] += f" — ATENÇÃO: Bling já mudou mas não marquei a divergência #{it['did']} ({type(e).__name__}); marque na tela, NÃO rode de novo pra ela"
+    return res
+
+
+def balancar_tudo(fazer=False, so_sku=None):
+    """CLI --balancar [--fazer] [--sku X]: lista (ou aplica) o balanço nos laudos que não acharam nada."""
+    cands = _sessao(_candidatos_balanco, padrao=[])
+    if so_sku:
+        cands = [x for x in cands if _key(x["sku"]) == _key(so_sku)]
+    entram = [x for x in cands if not x["motivo"]]
+    ficam = [x for x in cands if x["motivo"]]
+    print(f"\n{'APLICANDO' if fazer else 'SIMULAÇÃO (nada escrito)'}: balanço automático — {len(entram)} entram, {len(ficam)} ficam de fora\n", flush=True)
+    feitos, erros = 0, 0
+    for it in entram:
+        try:
+            r = _balancar(it, fazer)
+        except Exception as e:
+            r = {"ok": False, "msg": f"{type(e).__name__}: {e}"[:160], "antes": None, "fica": None}
+        tag = "FEITO " if (fazer and r["ok"]) else ("  ok  " if r["ok"] else " NÃO  ")
+        feitos += 1 if (fazer and r["ok"]) else 0
+        erros += 0 if r["ok"] else 1
+        print(f"  [{tag}] #{it['did']:<5} {it['sku']:<16} {it['nome'][:40]:<40} contado {it['contado']:g} / Bling na contagem {float(it['bling']):g}"
+              + (f" / agora {r['antes']:g} -> fica {r['fica']:g}" if r.get("antes") is not None else "") + f"   {r['msg']}", flush=True)
+    if ficam:
+        print(f"\nFicam de fora ({len(ficam)}):")
+        for it in ficam:
+            print(f"  #{it['did']:<5} {it['sku']:<16} {it['nome'][:40]:<40} {it['motivo']}")
+    print()
+    if fazer:
+        print(f"Balanços feitos no Bling: {feitos}" + (f" · não deu em {erros}" if erros else "") + ". As divergências ficaram 'substituída' (decidido por ROBO).")
+    else:
+        print(f"Para aplicar de verdade: venv/bin/python investigar_routes.py --balancar --fazer" + (f" --sku {so_sku}" if so_sku else ""))
+    return feitos
+
+
+def _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes, jan_ini=0, desde=None):
     """Tudo que o robô LEU na janela, fonte por fonte, com quantidade (zero aparece como zero) e uma linha do tempo única.
     Entra no laudo pro operador ver que ele olhou nota de entrada, Full, devolução, pedido, lançamento — não só o que virou achado."""
     def hm(ts):
         return datetime.fromtimestamp(int(ts), BRT).strftime("%d/%m %H:%M") if ts else "?"
     linha, fts = [], []
 
+    def antes(ts):
+        return bool(ts) and ts <= jan_ini
+
     # Bling: lançamentos (sem balanço) — entradas e saídas
-    e_ = sum(float(x.get("entrada") or 0) for _, x in lanc_jan)
-    s_ = sum(float(x.get("saida") or 0) for _, x in lanc_jan)
+    e_ = sum(float(x.get("entrada") or 0) for t, x in lanc_jan if not antes(t))
+    s_ = sum(float(x.get("saida") or 0) for t, x in lanc_jan if not antes(t))
     tipos = {}
     for t, x in lanc_jan:
+        if antes(t):
+            continue
         o = x.get("origem") or {}
         tp = "manual" if _eh_manual(x) else str(o.get("tipo") or "?").lower()
         tipos[tp] = tipos.get(tp, 0) + 1
@@ -1895,46 +2057,59 @@ def _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes):
         linha.append({"ts": t, "em": hm(t), "fonte": "bling", "o_que": (tp + (f" {o.get('numero')}" if o.get("numero") and tp != "manual" else "")
                                                                         + ((" " + x["usuario"]) if x.get("usuario") else "")).strip(),
                       "qtd": q, "obs": (x.get("obs") or "")[:60]})
-    fts.append({"fonte": "Lançamentos do Bling", "n": len(lanc_jan), "entrou": e_, "saiu": s_,
+    for t, x in lanc_jan:
+        if antes(t):
+            o = x.get("origem") or {}
+            tp = "manual" if _eh_manual(x) else str(o.get("tipo") or "?").lower()
+            linha.append({"ts": t, "em": hm(t), "fonte": "bling", "antes": True, "qtd": float(x.get("entrada") or 0) - float(x.get("saida") or 0),
+                          "o_que": (tp + (f" {o.get('numero')}" if o.get("numero") and tp != "manual" else "") + ((" " + x["usuario"]) if x.get("usuario") else "")).strip(),
+                          "obs": (x.get("obs") or "")[:60]})
+    n_ant = sum(1 for t, _ in lanc_jan if antes(t))
+    fts.append({"fonte": "Lançamentos do Bling", "n": len(lanc_jan) - n_ant, "antes": n_ant, "entrou": e_, "saiu": s_,
                 "detalhe": ", ".join(f"{v} {k}" for k, v in sorted(tipos.items(), key=lambda kv: -kv[1])) or None})
 
     # WMS: pedidos expedidos
-    ped = [p for p in saidas.get("pedidos") or [] if na_jan(_ts(p.get("em")))]
-    full_ped = [p for p in ped if str(p.get("logistica") or "").lower() == "fulfillment"]
-    galp = [p for p in ped if p not in full_ped]
-    for p in galp:
+    ped_t = [p for p in saidas.get("pedidos") or [] if na_jan(_ts(p.get("em"))) or antes(_ts(p.get("em")))]
+    full_ped = [p for p in ped_t if str(p.get("logistica") or "").lower() == "fulfillment"]
+    galp_t = [p for p in ped_t if p not in full_ped]
+    galp = [p for p in galp_t if not antes(_ts(p.get("em")))]
+    for p in galp_t:
         t = _ts(p.get("em"))
-        linha.append({"ts": t, "em": hm(t), "fonte": "wms_pedido", "o_que": f"pedido {p.get('origem')} {p.get('pedido')}" + (f" (PV {p['pv']})" if p.get("pv") else ""),
+        linha.append({"ts": t, "em": hm(t), "fonte": "wms_pedido", "antes": antes(t), "o_que": f"pedido {p.get('origem')} {p.get('pedido')}" + (f" (PV {p['pv']})" if p.get("pv") else ""),
                       "qtd": -float(p.get("qtd") or 0)})
-    fts.append({"fonte": "Pedidos expedidos (WMS)", "n": len(galp), "saiu": sum(float(p.get("qtd") or 0) for p in galp),
+    fts.append({"fonte": "Pedidos expedidos (WMS)", "n": len(galp), "antes": len(galp_t) - len(galp), "saiu": sum(float(p.get("qtd") or 0) for p in galp),
                 "detalhe": (f"{len(full_ped)} do Full (não saem do galpão)" if full_ped else None)})
 
     # WMS: remessas Full
-    rem = [r for r in remessas or [] if na_jan(r.get("ts"))]
-    for r in rem:
-        linha.append({"ts": r.get("ts"), "em": hm(r.get("ts")), "fonte": "wms_full", "o_que": f"remessa Full #{r['remessa']} {r.get('nome') or ''} ({r.get('status')})".strip(),
-                      "qtd": -float(r.get("unid") or 0)})
+    rem_t = [r for r in remessas or [] if na_jan(r.get("ts")) or antes(r.get("ts"))]
+    rem = [r for r in rem_t if not antes(r.get("ts"))]
+    for r in rem_t:
+        linha.append({"ts": r.get("ts"), "em": hm(r.get("ts")), "fonte": "wms_full", "antes": antes(r.get("ts")),
+                      "o_que": f"remessa Full #{r['remessa']} {r.get('nome') or ''} ({r.get('status')})".strip(), "qtd": -float(r.get("unid") or 0)})
     rf = fontes.get("remessas_full") or {}
-    fts.append({"fonte": "Remessas Full (WMS)", "n": len(rem), "saiu": sum(float(r.get("unid") or 0) for r in rem),
+    fts.append({"fonte": "Remessas Full (WMS)", "n": len(rem), "antes": len(rem_t) - len(rem), "saiu": sum(float(r.get("unid") or 0) for r in rem),
                 "detalhe": (f"{len(rf.get('sem_saida_no_bling') or [])} sem NF de saída no Bling" if rf.get("sem_saida_no_bling") else
                             ("todas com saída no Bling" if rem else None))})
 
     # WMS: notas de entrada (Recebimento)
-    rec = [r for r in ent.get("recebimento") or [] if na_jan(r.get("ts"))]
-    for r in rec:
-        linha.append({"ts": r.get("ts"), "em": hm(r.get("ts")), "fonte": "wms_nf_entrada",
+    rec_t = [r for r in ent.get("recebimento") or [] if na_jan(r.get("ts")) or antes(r.get("ts"))]
+    rec = [r for r in rec_t if not antes(r.get("ts"))]
+    for r in rec_t:
+        linha.append({"ts": r.get("ts"), "em": hm(r.get("ts")), "fonte": "wms_nf_entrada", "antes": antes(r.get("ts")),
                       "o_que": f"NF {r['nf']} {r.get('fornecedor') or ''} (NF {r['qtd_nf']:g}, conferido {r['conferida']:g}, {r.get('status')})".strip(),
                       "qtd": float(r.get("conferida") or 0)})
-    fts.append({"fonte": "Notas de entrada (Recebimento)", "n": len(rec), "entrou": sum(float(r.get("conferida") or 0) for r in rec),
+    fts.append({"fonte": "Notas de entrada (Recebimento)", "n": len(rec), "antes": len(rec_t) - len(rec), "entrou": sum(float(r.get("conferida") or 0) for r in rec),
                 "detalhe": (f"{sum(1 for r in rec if not r['entrada_feita'])} ainda sem entrada no Bling" if any(not r["entrada_feita"] for r in rec) else None)})
 
     # WMS: devoluções
-    dev = [d for d in ent.get("devolucoes") or [] if na_jan(d.get("ts"))]
-    for d in dev:
+    dev_t = [d for d in ent.get("devolucoes") or [] if na_jan(d.get("ts")) or antes(d.get("ts"))]
+    dev = [d for d in dev_t if not antes(d.get("ts"))]
+    for d in dev_t:
         st = f"{d.get('status')}" + (", bipada" if d.get("bipado") else ", não conferida") + (", sem NF" if d.get("sem_nf") else f", NF {d.get('nf')}")
-        linha.append({"ts": d.get("ts"), "em": hm(d.get("ts")), "fonte": "wms_devolucao", "o_que": f"devolução #{d['id']} venda {d.get('venda')} {d.get('loja') or ''} ({st})".strip(),
+        linha.append({"ts": d.get("ts"), "em": hm(d.get("ts")), "fonte": "wms_devolucao", "antes": antes(d.get("ts")),
+                      "o_que": f"devolução #{d['id']} venda {d.get('venda')} {d.get('loja') or ''} ({st})".strip(),
                       "qtd": float(d.get("qtd") or 0) if d.get("bipado") else 0.0})
-    fts.append({"fonte": "Devoluções (WMS)", "n": len(dev), "entrou": sum(float(d.get("qtd") or 0) for d in dev if d.get("bipado")),
+    fts.append({"fonte": "Devoluções (WMS)", "n": len(dev), "antes": len(dev_t) - len(dev), "entrou": sum(float(d.get("qtd") or 0) for d in dev if d.get("bipado")),
                 "detalhe": ", ".join(x for x in (
                     f"{sum(1 for d in dev if d.get('bipado'))} conferida(s)" if dev else "",
                     f"{sum(1 for d in dev if d.get('bipado') and d.get('sem_nf'))} sem NF" if any(d.get("bipado") and d.get("sem_nf") for d in dev) else "",
@@ -1951,10 +2126,12 @@ def _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes):
         linha.append({"ts": t, "em": hm(t), "fonte": "ml_devolucao", "o_que": f"devolução no ML venda {d.get('venda') or d.get('order')} sem registro no WMS", "qtd": 0.0})
 
     # WMS: não achado
-    na = [x for x in ent.get("nao_achado") or [] if na_jan(x.get("ts"))]
-    for x in na:
-        linha.append({"ts": x.get("ts"), "em": hm(x.get("ts")), "fonte": "wms_nao_achado", "o_que": f"não achado {x.get('por')} pedido {x.get('pedido')} ({x.get('status')})", "qtd": -float(x.get("qtd") or 0)})
-    fts.append({"fonte": "Relatos de 'não achei' (WMS)", "n": len(na), "saiu": sum(float(x.get("qtd") or 0) for x in na), "detalhe": None})
+    na_t = [x for x in ent.get("nao_achado") or [] if na_jan(x.get("ts")) or antes(x.get("ts"))]
+    na = [x for x in na_t if not antes(x.get("ts"))]
+    for x in na_t:
+        linha.append({"ts": x.get("ts"), "em": hm(x.get("ts")), "fonte": "wms_nao_achado", "antes": antes(x.get("ts")),
+                      "o_que": f"não achado {x.get('por')} pedido {x.get('pedido')} ({x.get('status')})", "qtd": -float(x.get("qtd") or 0)})
+    fts.append({"fonte": "Relatos de 'não achei' (WMS)", "n": len(na), "antes": len(na_t) - len(na), "saiu": sum(float(x.get("qtd") or 0) for x in na), "detalhe": None})
 
     mlf = fontes.get("ml") or {}
     if mlf:
@@ -1967,7 +2144,9 @@ def _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes):
         fts.append({"fonte": "Depósito Full (API do ML)", "n": int(mlf.get("operacoes_n") or 0), "detalhe": det or mlf.get("erro")})
 
     linha = sorted((l for l in linha if l.get("ts")), key=lambda l: l["ts"])
-    return {"fontes": fts, "linha_do_tempo": linha[-80:], "linha_n": len(linha), "fora_da_janela": {k: v for k, v in (fora or {}).items() if v}}
+    return {"fontes": fts, "linha_do_tempo": linha[-150:], "linha_n": len(linha), "antes_n": sum(1 for l in linha if l.get("antes")),
+            "leu_desde": desde.strftime("%d/%m/%Y") if desde else None, "balanco_em": _dia(jan_ini) if jan_ini else None,
+            "fora_da_janela": {k: v for k, v in (fora or {}).items() if v}}
 
 
 def _sugestao(achados, real_full, full_neg):
@@ -2040,7 +2219,7 @@ def varrer_devolucoes(corrigir=True, so_sku=None):
       - devolução registrada e não conferida -> status do envio no ML (chegou / não chegou)
     -> lista [{sku, nome, dif, ml_sem_registro, sem_nf, nao_conferidas, acoes}] só dos produtos com alguma devolução pendente."""
     ml = _ml()
-    desde = int((datetime.now(BRT) - timedelta(days=DIAS)).timestamp())
+    desde = int(_desde().timestamp())
     with db_session() as c:
         q = "SELECT id, sku, nome, contado, bling, separados FROM inv_divergencia WHERE status='aberta'"
         divs = [dict(r) for r in c.execute(q).fetchall()]
@@ -2308,7 +2487,7 @@ if __name__ == "__main__":                                 # python investigar_r
         sys.path.insert(0, BASE_DIR)
         _bs = _bling()
         _pid, _det = _produto(_bs, sys.argv[2])
-        _l = _lancamentos_bling(_pid, _deposito_local(), datetime.now(BRT) - timedelta(days=DIAS), bruto=True)
+        _l = _lancamentos_bling(_pid, _deposito_local(), _desde(), bruto=True)
         print(f"{len(_l)} lançamento(s) de {_det.get('nome')}. Os 3 mais recentes, como o Bling manda:")
         print(json.dumps([x.get("_bruto") for x in _l[:3]], ensure_ascii=False, indent=1, default=str))
     elif len(sys.argv) >= 3 and sys.argv[1] == "--sku":    # investiga um SKU agora, sem fila (teste)
@@ -2337,6 +2516,12 @@ if __name__ == "__main__":                                 # python investigar_r
         print("[DEVOLUÇÕES] olhando todas as divergências abertas (ML + devoluções do WMS)" + ("" if corr else ", sem corrigir") + "…", flush=True)
         _achou, _tot = varrer_devolucoes(corrigir=corr, so_sku=so)
         _mostrar_devolucoes(_achou, _tot, corr)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--balancar":
+        # Biel 07/12: laudo que não achou nada -> a contagem é o número final: balanço no Bling (só com --fazer)
+        sys.path.insert(0, BASE_DIR)
+        _tabelas()
+        so = sys.argv[sys.argv.index("--sku") + 1] if "--sku" in sys.argv else None
+        balancar_tudo(fazer="--fazer" in sys.argv, so_sku=so)
     elif len(sys.argv) >= 2 and sys.argv[1] == "--todas":
         # Biel 07/12: "--todas --completo" = investigação COMPLETA em todos (devoluções no ML, histórico do Full e correção
         # automática), maior diferença primeiro. Sem --completo: rodada leve (só aponta, sem ML), como antes.
