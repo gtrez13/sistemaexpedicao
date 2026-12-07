@@ -861,32 +861,75 @@ def _ml_itens_pedido(ml, order_id):
     return out
 
 
-def _ml_mapa_devolucoes(ml):
-    """Todas as reclamações do ML (180 d) com o SKU de cada pedido: {kz: [{claim, order, qtd, em}]}. Cache 2 h.
-    Biel 07/12: 'o robô tem que investigar de cabo a rabo' — pega devolução de pedido que o WMS nunca viu."""
+def _esperar_cota():
+    """Espera a pausa de cota do ML acabar (só no modo de linha de comando, que pode esperar)."""
+    pausa = _cache_get("ml_pausa", 10 ** 9)
+    falta = (float(pausa) - time.time()) if pausa else 0
+    if falta > 0:
+        print(f"    (cota do ML: esperando {int(falta) + 5} s e continuando de onde parou)", flush=True)
+        time.sleep(falta + 5)
+    else:
+        time.sleep(30)
+
+
+def _ml_mapa_devolucoes(ml, esperar=False, orcamento=None):
+    """Todas as reclamações do ML (180 d) com o SKU de cada pedido: ({kz: [{claim, order, qtd, em}]}, completo?).
+    Biel 07/12: 'o robô tem que investigar de cabo a rabo' — pega devolução de pedido que o WMS nunca viu.
+    Cada pedido aberto fica 30 d no cache, então o mapa vai completando entre uma rodada e outra.
+    esperar=True (linha de comando): na cota estourada espera e continua. orcamento: máx. de pedidos novos a abrir (laudo)."""
     cache = _cache_get("ml_dev_mapa", 2 * 3600)
     if cache is not None:
-        return cache
-    mapa = {}
-    for c in _ml_claims(ml):
-        itens = _ml_itens_pedido(ml, c["order"])
+        return cache, True
+    while True:
+        try:
+            claims = _ml_claims(ml)
+            break
+        except _CotaML:
+            if not esperar:
+                return {}, False
+            _esperar_cota()
+    mapa, completo, novos = {}, True, 0
+    for i, c in enumerate(claims, 1):
+        itens = _cache_get(f"ml_ord:{c['order']}", 30 * 86400)
+        if itens is None:
+            if orcamento is not None and novos >= orcamento:
+                completo = False
+                continue
+            while True:
+                try:
+                    itens = _ml_itens_pedido(ml, c["order"])
+                    break
+                except _CotaML:
+                    if not esperar:
+                        itens = None
+                        break
+                    _esperar_cota()
+            novos += 1
+            if itens is None:
+                completo = False
+                continue
+            if esperar and novos % 50 == 0:
+                print(f"    pedidos do ML abertos: {i}/{len(claims)}", flush=True)
+            time.sleep(0.12)
         for it in itens or []:
             mapa.setdefault(it["kz"], []).append({"claim": c["id"], "order": c["order"], "qtd": it["qtd"], "em": c["em"]})
-        time.sleep(0.05)
-    _cache_set("ml_dev_mapa", mapa)
-    return mapa
+    if completo:
+        _cache_set("ml_dev_mapa", mapa)
+    return mapa, completo
 
 
-def _devolucoes_ml(ml, sku, pedidos, ent):
+def _devolucoes_ml(ml, sku, pedidos, ent, esperar=False):
     """Devolução que existe no MERCADO LIVRE (caixa voltou pro galpão) e o WMS não registrou -> [{claim, venda, qtd, em}].
     Cruza as reclamações da conta com os pedidos desse SKU que o WMS expediu."""
     if not ml:
         return [], None
+    aviso = None
     try:
-        claims = _ml_claims(ml)
-        mapa = _ml_mapa_devolucoes(ml)
-    except _CotaML:
-        return [], "cota do ML: não conferi as devoluções no Mercado Livre"
+        mapa, completo = _ml_mapa_devolucoes(ml, esperar=esperar, orcamento=None if esperar else 15)
+        claims = _cache_get("ml_claims", 10 ** 9) or []
+        if not completo:
+            aviso = ("ML: ainda não abri todos os pedidos com reclamação (cota) — rode 'investigar_routes.py --devolucoes' "
+                     "para completar; o que já foi aberto foi conferido")
     except Exception as e:
         return [], f"reclamações do ML: {e}"[:120]
     por_pedido = {str(p["pedido"]): p for p in pedidos if p.get("pedido")}
@@ -905,14 +948,21 @@ def _devolucoes_ml(ml, sku, pedidos, ent):
             if n >= 30:
                 break
             n += 1
-            ret = _ml_retorno(ml, c["claim"])
+            while True:
+                try:
+                    ret = _ml_retorno(ml, c["claim"])
+                    break
+                except _CotaML:
+                    if not esperar:
+                        raise
+                    _esperar_cota()
             if not ret or not ret["tem"] or ret["destino"] == "warehouse" or ret["status"] != "delivered":
                 continue
             out.append({"claim": c["claim"], "venda": c["order"], "qtd": float(c.get("qtd") or 0), "em": c["em"],
                         "status_envio": ret["status"], "fonte": c["fonte"]})
     except _CotaML:
         return out, "cota do ML no meio das devoluções: conferi só parte"
-    return out, None
+    return out, aviso
 
 
 def _corrigir_devolucoes(sku, sem_registro, sem_nf):
@@ -1895,24 +1945,29 @@ def varrer_devolucoes(corrigir=True, so_sku=None):
         divs = [dict(r) for r in c.execute(q).fetchall()]
     if so_sku:
         divs = [d for d in divs if _kz(d["sku"]) == _kz(so_sku)]
+    if ml:
+        print("  montando o mapa das devoluções do ML (abre cada pedido com reclamação; da 2ª vez em diante é rápido)…", flush=True)
+        _mapa, _ok = _ml_mapa_devolucoes(ml, esperar=True)
+        print(f"  mapa pronto: {sum(len(v) for v in _mapa.values())} item(ns) devolvido(s)/reclamado(s) em {len(_mapa)} SKU(s)", flush=True)
     out = []
     for i, d in enumerate(divs, 1):
         sku = d["sku"]
         dif = float(d["contado"] or 0) + float(d["separados"] or 0) - float(d["bling"] or 0) if d.get("bling") is not None else None
         saidas = _sessao(_wms_saidas, sku, desde, padrao={"pedidos": []})
         ent = _sessao(_wms_entradas, sku, desde, padrao={"devolucoes": [], "recebimento": [], "nao_achado": []})
-        ml_sem, aviso = _devolucoes_ml(ml, sku, saidas["pedidos"], ent)
+        ml_sem, aviso = _devolucoes_ml(ml, sku, saidas["pedidos"], ent, esperar=True)
         cand = [x for x in ent["devolucoes"] if x["sem_nf"] and str(x.get("status") or "") not in NAO_PRATELEIRA
                 and x.get("volta_estoque") in (None, 1, True, "1")]
         sem_nf = [x for x in cand if x.get("bipado")]
         nao_conf = [x for x in cand if not x.get("bipado")]
         for x in nao_conf:
             st = None
-            if ml and x.get("claim"):
+            while ml and x.get("claim"):
                 try:
                     st = (_ml_retorno(ml, str(x["claim"])) or {}).get("status")
+                    break
                 except _CotaML:
-                    pass
+                    _esperar_cota()
             x["envio_ml"] = st or x.get("ml_envio")
         if not (ml_sem or sem_nf or nao_conf):
             continue
