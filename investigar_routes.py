@@ -22,7 +22,7 @@ Pistas (não entram na conta): BLING_NEGATIVO, BALANCO, LANCAMENTO_MANUAL, UNIDA
   CAUSAS_A_MAIS, *_SUSPEITA, LOTES_X_SALDO, KIT. Full (separado do galpão): FULL_ML, FULL_NEGATIVO.
 SEM_EXPLICACAO: o que sobrou. VEREDITO: uma ação (Corrigir na origem / Ajustar no Bling / Recontar / Recontar em unidades / Bateu).
 
-CLI: venv/bin/python investigar_routes.py --sku <SKU> | --devolucoes [--ver] | --todas [--completo] | --relatorio | --balancar [--fazer] [--confiar] [--sku X]
+CLI: venv/bin/python investigar_routes.py --sku <SKU> | --devolucoes [--ver] | --todas [--completo] | --relatorio | --balancar [--fazer] [--confiar] [--sku X [--forcar]]
 
 Rotas (prefixo do blueprint /api):
   GET  /inventario/laudos                         laudos (abertas por padrão; ?status=todas)
@@ -1905,6 +1905,8 @@ def _veredito(dif, explicado, achados, recont, bling_certo=None):
 # último número é o final e já era". Só entra quem o laudo mandou 'Ajustar no Bling' e cujos achados são apenas estes
 # (nenhuma causa concreta pra corrigir na origem, nada pra conferir antes):
 BALANCO_PERMITIDOS = {"SEM_EXPLICACAO", "BALANCO", "RECONTAGEM", "BLING_NEGATIVO", "FULL_ML", "FULL_NEGATIVO", "PENDENCIA_ANTES_BALANCO"}
+# Biel 07/12: "se der uma diferença maior que 10 itens, segura sem aplicar e mostra pra gente numa lista" (+ o histórico)
+BALANCO_MAX = float(os.environ.get("INV_BALANCO_MAX", "10") or 10)
 
 
 def _candidatos_balanco(c, confiar=False):
@@ -1948,8 +1950,32 @@ def _candidatos_balanco(c, confiar=False):
         elif str(r.get("bling_msg") or "").startswith("ROBO: balanço em andamento"):
             it["motivo"] = "balanço do robô ficou pela metade: confira o Bling e decida na tela"
         it["veredito"] = (ver.get("texto") or "")[:160]
+        it["erro"] = it["contado"] - float(r["bling"] or 0) if r["bling"] is not None else None
+        it["achados"] = [(a.get("tipo"), float(a.get("qtd") or 0), (a.get("texto") or "")[:140]) for a in (j.get("achados") or [])]
+        conf = ((j.get("fontes") or {}).get("conferido") or {})
+        it["conferido"] = conf.get("fontes") or []
+        it["janela"] = (j.get("fontes") or {}).get("janela") or {}
+        it["laudo_em"] = str(j.get("em") or "")[:16].replace("T", " ")
+        if not it["motivo"] and it["erro"] is not None and abs(it["erro"]) > BALANCO_MAX and not it.get("forcar"):
+            it["segurar"] = True
         out.append(it)
     return out
+
+
+def _mostrar_historico(it):
+    """Resumo da investigação de um produto segurado: o que o robô olhou e o que achou."""
+    jan = it.get("janela") or {}
+    print(f"     laudo #{it['laudo_id']} de {it['laudo_em']}" + (f" · conta de {jan.get('de', '')[:10]} a {jan.get('ate', '')[:10]}" if jan else "")
+          + (f" · leu registros desde {jan['leu_desde']}" if jan.get("leu_desde") else ""))
+    print(f"     veredito: {it.get('veredito') or '-'}")
+    if it.get("conferido"):
+        lidos = [f"{f['fonte']} {int(f.get('n') or 0)}" + (f" (+{f['antes']} antes do balanço)" if f.get("antes") else "") for f in it["conferido"]]
+        print("     olhou: " + "; ".join(lidos))
+    else:
+        print("     olhou: (laudo feito antes do histórico por fonte — rode 'robo_laudo.py " + str(it["sku"]) + " --novo' para ver tudo)")
+    for t, q, txt in it.get("achados") or []:
+        print(f"     - {t} {q:+g}: {txt}")
+    print(f"     ver completo: venv/bin/python robo_laudo.py {it['sku']}")
 
 
 def _balancar(it, fazer):
@@ -2005,7 +2031,7 @@ def _balancar(it, fazer):
     return res
 
 
-def balancar_tudo(fazer=False, so_sku=None, confiar=False):
+def balancar_tudo(fazer=False, so_sku=None, confiar=False, forcar=False):
     """CLI --balancar [--fazer] [--confiar] [--sku X]: lista (ou aplica) o balanço nos laudos que não acharam nada.
     --confiar (Biel 07/12: "o último número é o final e já era"): entra também o veredito 'Recontar' sem registro nenhum —
     a última contagem vale, mesmo sem recontagem ou com as duas contagens diferentes. 'Recontar em unidades' (caixa x unidade)
@@ -2013,10 +2039,14 @@ def balancar_tudo(fazer=False, so_sku=None, confiar=False):
     cands = _sessao(_candidatos_balanco, confiar, padrao=[])
     if so_sku:
         cands = [x for x in cands if _key(x["sku"]) == _key(so_sku)]
-    entram = [x for x in cands if not x["motivo"]]
+    if forcar and so_sku:
+        for x in cands:
+            x["segurar"] = False
+    entram = [x for x in cands if not x["motivo"] and not x.get("segurar")]
+    seguros = [x for x in cands if not x["motivo"] and x.get("segurar")]
     ficam = [x for x in cands if x["motivo"]]
     nf = sum(1 for x in cands if x.get("na_fila"))
-    print(f"\n{'APLICANDO' if fazer else 'SIMULAÇÃO (nada escrito)'}: balanço automático — {len(entram)} entram, {len(ficam)} ficam de fora"
+    print(f"\n{'APLICANDO' if fazer else 'SIMULAÇÃO (nada escrito)'}: balanço automático — {len(entram)} entram, {len(seguros)} segurados (diferença > {BALANCO_MAX:g}), {len(ficam)} ficam de fora"
           + (f" ({nf} ainda com laudo novo na fila do lote: rode de novo quando o lote acabar)" if nf else "") + "\n", flush=True)
     feitos, erros = 0, 0
     for it in entram:
@@ -2029,6 +2059,12 @@ def balancar_tudo(fazer=False, so_sku=None, confiar=False):
         erros += 0 if r["ok"] else 1
         print(f"  [{tag}] #{it['did']:<5} {it['sku']:<16} {it['nome'][:40]:<40} contado {it['contado']:g} / Bling na contagem {float(it['bling']):g}"
               + (f" / agora {r['antes']:g} -> fica {r['fica']:g}" if r.get("antes") is not None else "") + f"   {r['msg']}", flush=True)
+    if seguros:
+        print(f"\nSEGURADOS — diferença maior que {BALANCO_MAX:g}, o robô NÃO mexe; decidam vocês ({len(seguros)}):")
+        for it in sorted(seguros, key=lambda x: -abs(x["erro"] or 0)):
+            print(f"\n  #{it['did']:<5} {it['sku']:<16} {it['nome'][:50]}   contado {it['contado']:g} / Bling na contagem {float(it['bling']):g} / diferença {it['erro']:+g}")
+            _mostrar_historico(it)
+        print(f"\n  Para aplicar um deles mesmo assim: venv/bin/python investigar_routes.py --balancar --fazer --sku <SKU> --forcar" + (" --confiar" if confiar else ""))
     if ficam:
         print(f"\nFicam de fora ({len(ficam)}):")
         for it in ficam:
@@ -2529,7 +2565,7 @@ if __name__ == "__main__":                                 # python investigar_r
         sys.path.insert(0, BASE_DIR)
         _tabelas()
         so = sys.argv[sys.argv.index("--sku") + 1] if "--sku" in sys.argv else None
-        balancar_tudo(fazer="--fazer" in sys.argv, so_sku=so, confiar="--confiar" in sys.argv)
+        balancar_tudo(fazer="--fazer" in sys.argv, so_sku=so, confiar="--confiar" in sys.argv, forcar="--forcar" in sys.argv)
     elif len(sys.argv) >= 2 and sys.argv[1] == "--todas":
         # Biel 07/12: "--todas --completo" = investigação COMPLETA em todos (devoluções no ML, histórico do Full e correção
         # automática), maior diferença primeiro. Sem --completo: rodada leve (só aponta, sem ML), como antes.
