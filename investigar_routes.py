@@ -1876,11 +1876,11 @@ if __name__ == "__main__":                                 # python investigar_r
         _tabelas()
         with db_session() as c:
             _kk = str(sys.argv[2]).strip().lower().lstrip("0")
-            _dv = c.execute("SELECT id, contado, bling FROM inv_divergencia WHERE LTRIM(LOWER(sku),'0')=? AND status IN ('aberta','recontar') "
+            _div_cli = c.execute("SELECT id, contado, bling FROM inv_divergencia WHERE LTRIM(LOWER(sku),'0')=? AND status IN ('aberta','recontar') "
                             "ORDER BY id DESC LIMIT 1", (_kk,)).fetchone()
-            print(f"[INVESTIGA] divergência {_dv['id']} (contado {_dv['contado']:g} x Bling {_dv['bling'] if _dv['bling'] is not None else '?'})" if _dv
+            print(f"[INVESTIGA] divergência {_div_cli['id']} (contado {_div_cli['contado']:g} x Bling {_div_cli['bling'] if _div_cli['bling'] is not None else '?'})" if _div_cli
                   else "[INVESTIGA] sem divergência aberta desse produto: investiga sem contagem", flush=True)
-            lid = pedir(c, sys.argv[2], None, _dv["id"] if _dv else None, "cli")
+            lid = pedir(c, sys.argv[2], None, _div_cli["id"] if _div_cli else None, "cli")
             row = dict(c.execute("SELECT * FROM inv_laudo WHERE id=?", (lid,)).fetchone())
         _rodar(row)
         with db_session() as c:
