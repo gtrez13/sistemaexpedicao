@@ -15,8 +15,7 @@ G="https://raw.githubusercontent.com/gtrez13/sistemaexpedicao"
 PY=venv/bin/python; [ -x "$PY" ] || PY=python3
 
 # versões do recebimento_routes.py que já saíram do git (hash do conteúdo -> commit)
-CONHECIDAS="
-1a704f35ffb6c35e3bb95ec83d9de06d698b62f0 5bdf799
+CONHECIDAS="1a704f35ffb6c35e3bb95ec83d9de06d698b62f0 5bdf799
 1ce4feafcd1c02c841bad9ce3d5129f556d9d2d3 2a7e639
 47bfc413a14fedcd252c2eeef086812379dd5125 9afaf4f
 7f26b35e676410b6af5f00461dbdd3d43091e5af 7ca9eee
@@ -51,7 +50,11 @@ dabaad5943ddb5ffd86a7e7747b1b363f2d84960 deffdfe
 71c41d4bfc8659579a36b192ea9edfb4644447a5 f7d7edd
 b8b7754aa4401293c317d6d4c1690ca6f89b4376 6dee8f9
 1cea3f4d64fe24d87e050246a3321030b147494d c76f4ea
-2574d5087c326a53259b87e3be64182eddf11e0b fc7f692"
+2574d5087c326a53259b87e3be64182eddf11e0b fc7f692
+984ac60faabf24ffedd0f95dd5a425d22e8086db c319617
+6a28316f85076dd0d50ea4177cdfe0f0c6ad82d7 bc520e0
+6e0f9a8498432fdd2ac7b7f77026c6bb74334375 c6ca386
+890817eddabb2660624e75608a27bc047398cae0 310be36"
 hash_git() { "$PY" -c "import hashlib,sys; d=open(sys.argv[1],'rb').read(); print(hashlib.sha1(b'blob %d\0' % len(d) + d).hexdigest())" "$1"; }
 
 H=$(hash_git recebimento_routes.py)
@@ -71,7 +74,7 @@ else
   echo "PAREI: o recebimento_routes.py do servidor não é nenhuma versão do git (alguém mexeu nele no servidor)."
   echo "Não troquei nada. Comparando com as últimas versões para achar a mais parecida:"
   MELHOR=""; MENOR=999999
-  for c in deffdfe 69521d7 212e7d8 6ecda50 61ca98b; do
+  for c in deffdfe 69521d7 212e7d8 6ecda50 61ca98b f7d7edd; do
     curl -fsSL "$G/$c/recebimento_routes.py" -o ".rr_$c" || continue
     n=$(diff ".rr_$c" recebimento_routes.py | grep -c '^[<>]' || true)
     echo "  $c: $n linhas diferentes"
