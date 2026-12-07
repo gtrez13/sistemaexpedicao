@@ -22,7 +22,7 @@ Pistas (não entram na conta): BLING_NEGATIVO, BALANCO, LANCAMENTO_MANUAL, UNIDA
   CAUSAS_A_MAIS, *_SUSPEITA, LOTES_X_SALDO, KIT. Full (separado do galpão): FULL_ML, FULL_NEGATIVO.
 SEM_EXPLICACAO: o que sobrou. VEREDITO: uma ação (Corrigir na origem / Ajustar no Bling / Recontar / Recontar em unidades / Bateu).
 
-CLI: venv/bin/python investigar_routes.py --sku <SKU> | --devolucoes [--ver] | --todas [--completo] | --relatorio | --balancar [--fazer] [--confiar] [--sku X [--forcar]]
+CLI: venv/bin/python investigar_routes.py --sku <SKU> | --devolucoes [--ver] | --todas [--completo] | --relatorio | --balancar [--fazer] [--confiar] [--sku X [--forcar]] | --pendentes
 
 Rotas (prefixo do blueprint /api):
   GET  /inventario/laudos                         laudos (abertas por padrão; ?status=todas)
@@ -1904,7 +1904,49 @@ def _veredito(dif, explicado, achados, recont, bling_certo=None):
 # Biel 07/12: "os produtos que ele já rodou e está com status de que não achou nada no histórico pode fazer balanço e o
 # último número é o final e já era". Só entra quem o laudo mandou 'Ajustar no Bling' e cujos achados são apenas estes
 # (nenhuma causa concreta pra corrigir na origem, nada pra conferir antes):
-BALANCO_PERMITIDOS = {"SEM_EXPLICACAO", "BALANCO", "RECONTAGEM", "BLING_NEGATIVO", "FULL_ML", "FULL_NEGATIVO", "PENDENCIA_ANTES_BALANCO"}
+BALANCO_PERMITIDOS = {"SEM_EXPLICACAO", "BALANCO", "RECONTAGEM", "BLING_NEGATIVO", "FULL_ML", "FULL_NEGATIVO", "PENDENCIA_ANTES_BALANCO",
+                      "LOTES_X_SALDO", "KIT"}   # lotes do Bling fora do saldo e 'é componente de kit' não são movimento de estoque: não seguram
+# Explicação curta, em português de galpão, de cada achado (pro gerente de estoque entender o motivo sem decifrar código)
+EXPLICA = {
+    "BAIXA_SEM_EXPEDICAO": "o Bling baixou estoque de pedido que o WMS não expediu",
+    "BAIXA_DUPLICADA": "um pedido baixou o estoque duas vezes no Bling",
+    "BAIXA_DUPLICADA_SUSPEITA": "parece que um pedido baixou mais de uma vez (conferir)",
+    "VENDA_SEM_BAIXA": "pedido expedido pelo WMS que não baixou no Bling",
+    "LANCAMENTO_MANUAL": "alguém lançou estoque na mão no Bling (sem documento)",
+    "TRANSFERENCIA": "estoque transferido para outro depósito do Bling",
+    "ENTRADA_SEM_CONFERENCIA": "nota entrou no Bling sem passar pela conferência do Recebimento",
+    "ENTRADA_DUPLICADA": "a mesma nota de entrada foi lançada duas vezes",
+    "ENTRADA_DUPLICADA_SUSPEITA": "parece que uma nota entrou mais de uma vez (conferir)",
+    "RECEBIMENTO_SEM_ENTRADA": "o galpão conferiu a nota e a entrada ainda não foi lançada no Bling",
+    "RECEBIMENTO_A_MENOS": "a nota entrou inteira no Bling mas chegou menos",
+    "ESTORNO_APOS_BALANCO": "pedido estornado depois do balanço (voltou estoque que talvez não devia)",
+    "PEDIDO_CANCELADO_COM_BAIXA": "pedido cancelado que mesmo assim baixou o estoque",
+    "DEVOLUCAO_SEM_NF": "devolução conferida no galpão sem NF de devolução no Bling",
+    "DEVOLUCAO_NAO_CONFERIDA": "devolução que o ML diz que chegou e ninguém conferiu",
+    "DEVOLUCAO_ML_SEM_REGISTRO": "devolução no Mercado Livre que não existe no WMS",
+    "REMESSA_FULL_SEM_NF": "remessa pro Full saiu do galpão sem NF no Bling",
+    "NAO_ACHADO": "relato de 'não achei' zerou o Bling",
+    "UNIDADE_ERRADA": "parece que contaram caixa/pacote em vez de unidade",
+    "CAUSAS_A_MAIS": "as causas somam mais que a diferença (parte já foi corrigida)",
+    "CAUSAS_CONTRARIAS": "o que o robô achou vai no sentido contrário da diferença",
+    "LOTES_X_SALDO": "os lotes do Bling não batem com o saldo",
+    "KIT": "é componente de kit",
+    "BLING_NEGATIVO": "o Bling chegou a ficar negativo",
+    "BALANCO": "houve balanço manual no período",
+    "RECONTAGEM": "foi recontado",
+    "SEM_EXPLICACAO": "nenhum registro explica",
+    "PENDENCIA_ANTES_BALANCO": "pendência de documento de antes do balanço",
+}
+
+
+def _explica(achados):
+    """[(tipo, qtd, texto)] -> 'o Bling baixou ... (-12); alguém lançou na mão (+3)'."""
+    partes = []
+    for t, q, _ in achados:
+        if t in BALANCO_PERMITIDOS or t == "SEM_EXPLICACAO":
+            continue
+        partes.append(EXPLICA.get(t, t) + (f" ({q:+g})" if q else ""))
+    return "; ".join(partes)
 # Biel 07/12: "se for 10 pra menos do que a gente contou não faz; se a gente contou 10 pra cima pode tacar pau": segura só
 # quando a contagem TIRA mais de BALANCO_MAX do Bling (falta no galpão). Sobra (contou mais) aplica em qualquer tamanho.
 BALANCO_MAX = float(os.environ.get("INV_BALANCO_MAX", "10") or 10)
@@ -1941,9 +1983,9 @@ def _candidatos_balanco(c, confiar=False):
         elif not ver:
             it["motivo"] = "laudo antigo (sem veredito): rode de novo"
         elif ver.get("acao") != "AJUSTAR_BLING" and not (confiar and ver.get("acao") == "RECONTAR"):
-            it["motivo"] = f"veredito é {ver.get('rotulo') or ver.get('acao')}" + (" (entra com --confiar)" if ver.get("acao") == "RECONTAR" else "")
+            it["motivo"] = f"veredito é {ver.get('rotulo') or ver.get('acao')}: {(ver.get('texto') or '')[:150]}" + (" (entra com --confiar)" if ver.get("acao") == "RECONTAR" else "")
         elif tipos - BALANCO_PERMITIDOS:
-            it["motivo"] = "laudo achou registros: " + ", ".join(sorted(tipos - BALANCO_PERMITIDOS))
+            it["motivo"] = "tem registro pra olhar: " + _explica([(a.get("tipo"), float(a.get("qtd") or 0), "") for a in (j.get("achados") or [])])
         elif r["bling"] is None:
             it["motivo"] = "divergência sem o Bling da hora da contagem"
         elif ult and r["terminou_em"] and ult > float(r["terminou_em"]):
@@ -1951,6 +1993,7 @@ def _candidatos_balanco(c, confiar=False):
         elif str(r.get("bling_msg") or "").startswith("ROBO: balanço em andamento"):
             it["motivo"] = "balanço do robô ficou pela metade: confira o Bling e decida na tela"
         it["veredito"] = (ver.get("texto") or "")[:160]
+        it["veredito_acao"] = ver.get("acao")
         it["erro"] = it["contado"] - float(r["bling"] or 0) if r["bling"] is not None else None
         it["achados"] = [(a.get("tipo"), float(a.get("qtd") or 0), (a.get("texto") or "")[:140]) for a in (j.get("achados") or [])]
         conf = ((j.get("fontes") or {}).get("conferido") or {})
@@ -2072,13 +2115,72 @@ def balancar_tudo(fazer=False, so_sku=None, confiar=False, forcar=False):
     if ficam:
         print(f"\nFicam de fora ({len(ficam)}):")
         for it in ficam:
-            print(f"  #{it['did']:<5} {it['sku']:<16} {it['nome'][:40]:<40} {it['motivo']}")
+            dif = f"contado {it['contado']:g} / Bling {float(it['bling']):g} / dif {it['erro']:+g}" if it.get("erro") is not None else ""
+            print(f"  #{it['did']:<5} {it['sku']:<16} {it['nome'][:44]:<44} {dif}")
+            print(f"         -> {it['motivo']}")
     print()
     if fazer:
         print(f"Balanços feitos no Bling: {feitos}" + (f" · não deu em {erros}" if erros else "") + ". As divergências ficaram 'substituída' (decidido por ROBO).")
     else:
         print(f"Para aplicar de verdade: venv/bin/python investigar_routes.py --balancar --fazer" + (" --confiar" if confiar else "") + (f" --sku {so_sku}" if so_sku else ""))
     return feitos
+
+
+def pendentes(confiar=True):
+    """CLI --pendentes: relatório pro gerente de estoque do que o robô NÃO balanceou sozinho, agrupado pelo que tem que ser
+    feito, em português claro. Grava um .txt em downloads/investigar."""
+    cands = _sessao(_candidatos_balanco, confiar, padrao=[])
+    grupos = {"corrigir": [], "olhar": [], "segurado": [], "unidade": [], "fila": [], "outros": []}
+    ACAO_TXT = {"corrigir": "CORRIGIR NA ORIGEM (tem causa concreta: nota, pedido, devolução)",
+                "olhar": "OLHAR O REGISTRO ANTES DE MEXER (o Bling tem lançamento que o galpão não conhece)",
+                "segurado": f"CONTAGEM TIRA MAIS DE {BALANCO_MAX:g} DO BLING (o robô não achou nada, mas é muita coisa: conferir a prateleira e decidir)",
+                "unidade": "RECONTAR EM UNIDADES (parece que contaram caixa/pacote)",
+                "fila": "AINDA SEM LAUDO (o robô não terminou de investigar)",
+                "outros": "OUTROS"}
+    for it in cands:
+        if not it["motivo"] and not it.get("segurar"):
+            continue   # vai no balanço automático
+        tipos = {t for t, _, _ in it.get("achados") or []}
+        acao = (it.get("veredito_acao") or "")
+        if it.get("segurar"):
+            g = "segurado"
+        elif "sem laudo" in (it["motivo"] or "") or "laudo antigo" in (it["motivo"] or "") or "contaram de novo" in (it["motivo"] or ""):
+            g = "fila"
+        elif "Recontar em unidades" in (it["motivo"] or "") or "UNIDADE_ERRADA" in tipos:
+            g = "unidade"
+        elif tipos & (CAUSAS_CONCRETAS | {"DEVOLUCAO_NAO_CONFERIDA"}) or "Corrigir na origem" in (it["motivo"] or ""):
+            g = "corrigir"
+        elif tipos - BALANCO_PERMITIDOS:
+            g = "olhar"
+        else:
+            g = "outros"
+        grupos[g].append(it)
+    linhas = [f"DIVERGÊNCIAS DO INVENTÁRIO QUE O ROBÔ NÃO FECHOU SOZINHO — {datetime.now(BRT).strftime('%d/%m/%Y %H:%M')}", ""]
+    for g in ("corrigir", "olhar", "segurado", "unidade", "fila", "outros"):
+        lst = grupos[g]
+        if not lst:
+            continue
+        linhas += [f"=== {ACAO_TXT[g]} — {len(lst)} produto(s)", ""]
+        for it in sorted(lst, key=lambda x: -abs(x.get("erro") or 0)):
+            dif = f"contado {it['contado']:g} × Bling {float(it['bling']):g} = {it['erro']:+g}" if it.get("erro") is not None else "sem Bling da contagem"
+            linhas.append(f"- {it['nome'][:60]}  [{it['sku']}]  {dif}")
+            exp = _explica(it.get("achados") or [])
+            if exp:
+                linhas.append(f"    o que o robô achou: {exp}")
+            for t, q, txt in it.get("achados") or []:
+                if t in CAUSAS_CONCRETAS or t in ("DEVOLUCAO_NAO_CONFERIDA", "BAIXA_SEM_EXPEDICAO", "TRANSFERENCIA", "LANCAMENTO_MANUAL", "ESTORNO_APOS_BALANCO", "UNIDADE_ERRADA", "ENTRADA_SEM_CONFERENCIA"):
+                    linhas.append(f"    · {txt}")
+            if it.get("veredito"):
+                linhas.append(f"    robô diz: {it['veredito']}")
+            linhas.append("")
+    txt = "\n".join(linhas)
+    print(txt)
+    pasta = os.path.join(BASE_DIR, "downloads", "investigar")
+    os.makedirs(pasta, exist_ok=True)
+    arq = os.path.join(pasta, f"pendentes_{datetime.now(BRT).strftime('%Y%m%d_%H%M')}.txt")
+    with open(arq, "w", encoding="utf-8") as f:
+        f.write(txt)
+    print(f"\nArquivo pro gerente: {arq}")
 
 
 def _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes, jan_ini=0, desde=None):
@@ -2570,6 +2672,10 @@ if __name__ == "__main__":                                 # python investigar_r
         _tabelas()
         so = sys.argv[sys.argv.index("--sku") + 1] if "--sku" in sys.argv else None
         balancar_tudo(fazer="--fazer" in sys.argv, so_sku=so, confiar="--confiar" in sys.argv, forcar="--forcar" in sys.argv)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--pendentes":
+        sys.path.insert(0, BASE_DIR)
+        _tabelas()
+        pendentes(confiar="--sem-confiar" not in sys.argv)
     elif len(sys.argv) >= 2 and sys.argv[1] == "--todas":
         # Biel 07/12: "--todas --completo" = investigação COMPLETA em todos (devoluções no ML, histórico do Full e correção
         # automática), maior diferença primeiro. Sem --completo: rodada leve (só aponta, sem ML), como antes.
