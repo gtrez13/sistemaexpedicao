@@ -42,7 +42,16 @@ f8654134ab54e2f3f223bfc982c23473d0de5064 1efcd85
 43551a77caa62caeee1fcfdf2dd4cd49ac50dce4 f251b52
 9ff5d487d7f5ad1c3654aea55f1ff6c6506dd8e7 dcaa82b
 b51739710024a70ee1c4dcf80aa5e7ff23da3009 85ee75d
-3ed68e4c8b1e066935b5fc9b991b7237790b5063 1ee6695"
+3ed68e4c8b1e066935b5fc9b991b7237790b5063 1ee6695
+dabaad5943ddb5ffd86a7e7747b1b363f2d84960 deffdfe
+5c199912e77c3f28a531cd4cbf8962751651edd5 69521d7
+783fa58443e7e50899fce9dddc1158db648d1f40 212e7d8
+88ae7cd8a7bed43b0bfe28194e1798c82f9e9f8f 6ecda50
+2062916f78370c114f40d83cbbabf84b89085e8a 61ca98b
+71c41d4bfc8659579a36b192ea9edfb4644447a5 f7d7edd
+b8b7754aa4401293c317d6d4c1690ca6f89b4376 6dee8f9
+1cea3f4d64fe24d87e050246a3321030b147494d c76f4ea
+2574d5087c326a53259b87e3be64182eddf11e0b fc7f692"
 hash_git() { "$PY" -c "import hashlib,sys; d=open(sys.argv[1],'rb').read(); print(hashlib.sha1(b'blob %d\0' % len(d) + d).hexdigest())" "$1"; }
 
 H=$(hash_git recebimento_routes.py)
@@ -62,7 +71,7 @@ else
   echo "PAREI: o recebimento_routes.py do servidor não é nenhuma versão do git (alguém mexeu nele no servidor)."
   echo "Não troquei nada. Comparando com as últimas versões para achar a mais parecida:"
   MELHOR=""; MENOR=999999
-  for c in 56c07a7 cf0b67a 3bce6b0 17ca7f3 5e6907a; do
+  for c in deffdfe 69521d7 212e7d8 6ecda50 61ca98b; do
     curl -fsSL "$G/$c/recebimento_routes.py" -o ".rr_$c" || continue
     n=$(diff ".rr_$c" recebimento_routes.py | grep -c '^[<>]' || true)
     echo "  $c: $n linhas diferentes"
