@@ -781,6 +781,9 @@ def _wms_entradas(c, sku, desde_ts):
 
 # ─────────────────────────── devoluções: ML x WMS x Bling, e a correção ───────────────────────────
 CORRIGIR = (os.environ.get("INV_ROBO_CORRIGIR", "1") or "1").strip() not in ("0", "false", "False")   # o robô corrige devolução sozinho
+# Biel 07/12: "tem que ser apenas os 5" — sozinho o robô só GERA NF de devolução já conferida. Registrar no WMS a devolução
+# que o ML tem e ninguém registrou fica como aviso pro operador (INV_ROBO_REGISTRAR=1 liga).
+REGISTRAR = (os.environ.get("INV_ROBO_REGISTRAR", "0") or "0").strip() in ("1", "true", "True")
 ML_DEV_DIAS = int(os.environ.get("INV_ML_DEV_DIAS", "120") or 120)
 
 
@@ -839,32 +842,74 @@ def _ml_retorno(ml, cid):
     return out
 
 
+def _ml_itens_pedido(ml, order_id):
+    """[{kz, sku, qtd}] dos itens do pedido do ML (cache 30 d: pedido fechado não muda)."""
+    ck = f"ml_ord:{order_id}"
+    cache = _cache_get(ck, 30 * 86400)
+    if cache is not None:
+        return cache
+    r = _ml_get(ml, f"/orders/{order_id}")
+    if r is None or r.status_code != 200:
+        return None
+    out = []
+    for it in (r.json() or {}).get("order_items") or []:
+        item = it.get("item") or {}
+        cod = item.get("seller_sku") or item.get("seller_custom_field") or ""
+        if cod:
+            out.append({"kz": _kz(cod), "sku": cod, "qtd": float(it.get("quantity") or 0)})
+    _cache_set(ck, out)
+    return out
+
+
+def _ml_mapa_devolucoes(ml):
+    """Todas as reclamações do ML (180 d) com o SKU de cada pedido: {kz: [{claim, order, qtd, em}]}. Cache 2 h.
+    Biel 07/12: 'o robô tem que investigar de cabo a rabo' — pega devolução de pedido que o WMS nunca viu."""
+    cache = _cache_get("ml_dev_mapa", 2 * 3600)
+    if cache is not None:
+        return cache
+    mapa = {}
+    for c in _ml_claims(ml):
+        itens = _ml_itens_pedido(ml, c["order"])
+        for it in itens or []:
+            mapa.setdefault(it["kz"], []).append({"claim": c["id"], "order": c["order"], "qtd": it["qtd"], "em": c["em"]})
+        time.sleep(0.05)
+    _cache_set("ml_dev_mapa", mapa)
+    return mapa
+
+
 def _devolucoes_ml(ml, sku, pedidos, ent):
     """Devolução que existe no MERCADO LIVRE (caixa voltou pro galpão) e o WMS não registrou -> [{claim, venda, qtd, em}].
     Cruza as reclamações da conta com os pedidos desse SKU que o WMS expediu."""
-    if not ml or not pedidos:
+    if not ml:
         return [], None
     try:
         claims = _ml_claims(ml)
+        mapa = _ml_mapa_devolucoes(ml)
     except _CotaML:
         return [], "cota do ML: não conferi as devoluções no Mercado Livre"
     except Exception as e:
         return [], f"reclamações do ML: {e}"[:120]
     por_pedido = {str(p["pedido"]): p for p in pedidos if p.get("pedido")}
     conhecidas = {str(d.get("claim") or "") for d in ent["devolucoes"]} | {str(d.get("venda") or "") for d in ent["devolucoes"]}
+    cand = {}
+    for c in claims:                                         # pedidos que o WMS expediu
+        if c["order"] in por_pedido:
+            cand[c["id"]] = {"claim": c["id"], "order": c["order"], "qtd": float(por_pedido[c["order"]].get("qtd") or 0), "em": c["em"], "fonte": "WMS"}
+    for x in mapa.get(_kz(sku), []):                         # qualquer pedido do ML com esse SKU (o WMS pode nunca ter visto)
+        cand.setdefault(x["claim"], {**x, "fonte": "ML"})
     out, n = [], 0
     try:
-        for c in claims:
-            if c["order"] not in por_pedido or c["id"] in conhecidas or c["order"] in conhecidas:
+        for c in sorted(cand.values(), key=lambda z: z["em"], reverse=True):
+            if c["claim"] in conhecidas or c["order"] in conhecidas:
                 continue
-            if n >= 12:
+            if n >= 30:
                 break
             n += 1
-            ret = _ml_retorno(ml, c["id"])
+            ret = _ml_retorno(ml, c["claim"])
             if not ret or not ret["tem"] or ret["destino"] == "warehouse" or ret["status"] != "delivered":
                 continue
-            p = por_pedido[c["order"]]
-            out.append({"claim": c["id"], "venda": c["order"], "qtd": float(p.get("qtd") or 0), "em": c["em"], "status_envio": ret["status"]})
+            out.append({"claim": c["claim"], "venda": c["order"], "qtd": float(c.get("qtd") or 0), "em": c["em"],
+                        "status_envio": ret["status"], "fonte": c["fonte"]})
     except _CotaML:
         return out, "cota do ML no meio das devoluções: conferi só parte"
     return out, None
@@ -882,8 +927,8 @@ def _corrigir_devolucoes(sku, sem_registro, sem_nf):
     DV = _dv()
     for d in sem_registro:
         a = {"o_que": "registrar devolução do ML no WMS", "venda": d["venda"], "claim": d["claim"], "ok": False, "msg": ""}
-        if not CORRIGIR:
-            a["msg"] = "correção automática desligada (INV_ROBO_CORRIGIR=0)"
+        if not CORRIGIR or not REGISTRAR:
+            a["msg"] = "registrar na tela Devoluções (Importar do ML pela venda) e conferir na prancheta — o robô não registra sozinho"
         else:
             try:
                 r = DV.importar_do_ml(so_venda=d["venda"], pausa=0.2)
@@ -995,6 +1040,31 @@ def _ultima_recontagem(c, sku):
     r = c.execute("SELECT antes, depois, por, terminou_em FROM inv_recontar WHERE LTRIM(LOWER(sku_key),'0')=? AND status='feita' "
                   "ORDER BY id DESC LIMIT 1", (str(sku).strip().lower().lstrip("0"),)).fetchone()
     return dict(r) if r else None
+
+
+def _bling_situacao_pv(bs, numero):
+    """Nome da situação do pedido de venda nº <numero> no Bling ('Cancelado', 'Atendido'…). Cache 3 d; None se não deu."""
+    ck = f"bl_ped:{numero}"
+    cache = _cache_get(ck, 3 * 86400)
+    if cache is not None:
+        return cache or None
+    try:
+        time.sleep(0.35)                                     # Bling: 3 chamadas/s
+        r = bs._get("/pedidos/vendas", params={"numero": numero, "limite": 5})
+        lst = [x for x in ((r.json() or {}).get("data") or []) if str(x.get("numero")) == str(numero)]
+        if len(lst) != 1:
+            _cache_set(ck, "")
+            return None
+        sid = (lst[0].get("situacao") or {}).get("id")
+        nome = _cache_get(f"bl_sit:{sid}", 30 * 86400)
+        if nome is None and sid:
+            time.sleep(0.35)
+            nome = ((bs._get(f"/situacoes/{sid}").json() or {}).get("data") or {}).get("nome") or ""
+            _cache_set(f"bl_sit:{sid}", nome)
+        _cache_set(ck, nome or "")
+        return nome or None
+    except Exception:
+        return None
 
 
 def _wms_status_por_pv(c, pvs):
@@ -1446,13 +1516,22 @@ def investigar(sku, divergencia_id=None, leve=False):
                 d["liq"] += float(x.get("saida") or 0) - float(x.get("entrada") or 0)
         vendas_bling = {k: v for k, v in vendas_bling.items() if k and v["liq"] > 0}
         st_wms = _sessao(_wms_status_por_pv, list(vendas_bling), padrao={}) if vendas_bling else {}
-        canc = [(k, v) for k, v in vendas_bling.items() if "CANCEL" in str(st_wms.get(k) or "").upper()]
+        canc = [(k, v, "WMS") for k, v in vendas_bling.items() if "CANCEL" in str(st_wms.get(k) or "").upper()]
+        # 07/12 ("de cabo a rabo"): situação do pedido NO BLING — cancelado/devolvido lá com a baixa ainda de pé
+        if not leve:
+            ja = {k for k, _, _ in canc}
+            for k, v in sorted(vendas_bling.items(), key=lambda kv: -kv[1]["t"])[:40]:
+                if k in ja:
+                    continue
+                nome_st = _bling_situacao_pv(bs, k)
+                if nome_st and re.search(r"cancel|devol", nome_st, re.I):
+                    canc.append((k, v, f"Bling: {nome_st}"))
         if canc:
-            q = sum(v["liq"] for _, v in canc)
+            q = sum(v["liq"] for _, v, _ in canc)
             achados.append({"tipo": "PEDIDO_CANCELADO_COM_BAIXA", "qtd": q, "grave": True,
-                            "texto": f"{len(canc)} pedido(s) CANCELADO(s) no WMS que baixaram o estoque no Bling e não estornaram ({q:g} un.): "
-                                     + ", ".join(f"PV {k} ({_dia(v['t'])}, {v['liq']:g})" for k, v in canc[:8])
-                                     + ". O produto nunca saiu: estornar a saída desses pedidos no Bling (ou cancelar o pedido lá)."})
+                            "texto": f"{len(canc)} pedido(s) CANCELADO(s)/DEVOLVIDO(s) que baixaram o estoque no Bling e não estornaram ({q:g} un.): "
+                                     + ", ".join(f"PV {k} ({_dia(v['t'])}, {v['liq']:g}, {fonte})" for k, v, fonte in canc[:8])
+                                     + ". O produto não saiu ou voltou: estornar a saída desses pedidos no Bling (ou lançar a devolução)."})
         ini_wms = _sessao(_wms_pedidos_inicio)
         nao_conhece = [(k, v) for k, v in vendas_bling.items() if k not in st_wms and ini_wms and v["t"] >= ini_wms + 86400]
         if nao_conhece and dif is not None and dif > 0:
@@ -1855,7 +1934,8 @@ def _mostrar_devolucoes(achou, total, corrigir):
     for a in sorted(achou, key=lambda x: -abs(x["dif"] or 0)):
         print(f"\n{str(a['nome'])[:60]}  (SKU {a['sku']}, diferença {a['dif']:+g})" if a["dif"] is not None else f"\n{a['nome']} (SKU {a['sku']})")
         for x in a["ml_sem_registro"]:
-            print(f"   ML fora do WMS : venda {x['venda']} ({x['em']}, {x['qtd']:g} un.) — a caixa voltou e ninguém registrou")
+            print(f"   ML fora do WMS : venda {x['venda']} ({x['em']}, {x['qtd']:g} un.) — a caixa voltou e ninguém registrou"
+                  + (" (pedido que o WMS nunca viu)" if x.get("fonte") == "ML" else ""))
         for x in a["sem_nf"]:
             print(f"   Sem NF         : devolução #{x['id']} venda {x['venda']} ({x['qtd']:g} un., conferida)")
         for x in a["nao_conferidas"]:
