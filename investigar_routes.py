@@ -362,7 +362,7 @@ def _kits_que_usam(bs, pid, sku):
     return out
 
 
-def _lancamentos_bling(pid, deposito, desde):
+def _lancamentos_bling(pid, deposito, desde, bruto=False):
     """Lançamentos do Controle de Estoques do Bling (rota interna, sessão do robô). -> lista ou lança erro com motivo."""
     from playwright.sync_api import sync_playwright
     from services.bling_entrada_robo import UA, _Tela
@@ -429,7 +429,9 @@ def _lancamentos_bling(pid, deposito, desde):
                                 "entrada": _num(x.get("entrada")), "saida": _num(x.get("saida")), "balanco": _num(x.get("balanco")),
                                 "qtd": _num(x.get("quantidade")), "saldo_anterior": _num(x.get("saldoAnterior")),
                                 "deposito": str(x.get("idDeposito") or dep), "obs": (x.get("obs") or "")[:200],
-                                "origem": _origem(x), "usuario": x.get("usuario") or x.get("nomeUsuario") or ""}
+                                "origem": _origem(x), "usuario": _usuario(x)}
+                        if bruto:
+                            item["_bruto"] = x
                         out.append(item)
                         if dt and dt < desde:
                             parou = True
@@ -443,6 +445,17 @@ def _lancamentos_bling(pid, deposito, desde):
         finally:
             b.close()
     return out
+
+
+def _usuario(x):
+    """Quem lançou: o Bling não manda sempre no mesmo campo (07/12: veio vazio no guincho)."""
+    for k in ("usuario", "nomeUsuario", "usuarioNome", "nome_usuario", "responsavel", "user", "criadoPor", "usuarioLancamento"):
+        v = x.get(k)
+        if isinstance(v, dict):
+            v = v.get("nome") or v.get("name") or v.get("login") or v.get("email")
+        if v and str(v).strip():
+            return str(v).strip()[:40]
+    return ""
 
 
 def _qtd_no_pedido(bs, numero, sku, pid):
@@ -785,6 +798,14 @@ def _eh_pedido(x):
     return str((x.get("origem") or {}).get("tipo") or "").lower().startswith("pedido")
 
 
+def _linha_lanc(t, x, tirar=None):
+    """'22/11 joao -6 (amostra)' — um lançamento numa linha curta pro laudo."""
+    obs = re.sub(tirar, "", x.get("obs") or "", flags=re.I) if tirar else (x.get("obs") or "")
+    obs = obs.strip(" ()")
+    q = f"+{float(x['entrada']):g}" if (x.get("entrada") or 0) > 0 else f"-{float(x.get('saida') or 0):g}"
+    return f"{_dia(t)}{(' ' + x['usuario']) if x.get('usuario') else ''} {q}" + (f" ({obs[:50]})" if obs else "")
+
+
 def _eh_manual(x):
     o = x.get("origem") or {}
     return str(o.get("tipo") or "").lower() in ("manual", "?", "") or not str(o.get("numero") or "").strip("0 ")
@@ -1110,15 +1131,26 @@ def investigar(sku, divergencia_id=None, leve=False):
                                      + "; ".join(f"{d['tipo']} {num}: {d['n']}x {d['qs'][0]:g} ({', '.join(d['quando'][:4])})" for num, d, liq in e_susp[:6])
                                      + ". Confira no Bling se a nota entrou em dobro."})
 
-        # 12) lançamento manual (sem documento) depois do último balanço: alguém mexeu na mão — pista, com quem e quando
-        man = [(t, x) for t, x in lanc_jan if _eh_manual(x) and x["id"] not in usados and ((x.get("entrada") or 0) > 0 or (x.get("saida") or 0) > 0)]
+        # 12a) transferência entre depósitos (guincho 07/12: "Transferência (o produto está na devolução)"): o Bling tirou do Local e pôs
+        # em outro depósito. Se o produto continua na prateleira, a contagem dá a mais exatamente isso.
+        def _eh_transf(x):
+            return bool(re.search(r"transfer", (x.get("obs") or "") + " " + str((x.get("origem") or {}).get("tipo") or "") + " "
+                                  + str((x.get("origem") or {}).get("titulo") or ""), re.I))
+        trf = [(t, x) for t, x in lanc_jan if _eh_transf(x) and x["id"] not in usados and ((x.get("entrada") or 0) > 0 or (x.get("saida") or 0) > 0)]
+        if trf:
+            ef = sum(float(x.get("entrada") or 0) - float(x.get("saida") or 0) for _, x in trf)
+            achados.append({"tipo": "TRANSFERENCIA", "qtd": ef, "grave": False,
+                            "texto": f"{len(trf)} transferência(s) do Local para outro depósito do Bling depois do último balanço (efeito no Local {ef:+g}): "
+                                     + "; ".join(_linha_lanc(t, x, tirar=r"^Transfer[êe]ncia\s*") for t, x in trf[:8])
+                                     + ". Se esses produtos estão de volta na prateleira (ou nunca saíram), a contagem dá a mais esse tanto: transferir de volta pro Local."})
+
+        # 12b) lançamento manual (sem documento) depois do último balanço: alguém mexeu na mão — pista, com quem e quando
+        man = [(t, x) for t, x in lanc_jan if _eh_manual(x) and not _eh_transf(x) and x["id"] not in usados and ((x.get("entrada") or 0) > 0 or (x.get("saida") or 0) > 0)]
         if man:
             ef = sum(float(x.get("entrada") or 0) - float(x.get("saida") or 0) for _, x in man)
             achados.append({"tipo": "LANCAMENTO_MANUAL", "qtd": ef, "grave": False,
                             "texto": f"{len(man)} lançamento(s) manual(is) sem documento depois do último balanço (efeito no Bling {ef:+g}): "
-                                     + "; ".join(f"{_dia(t)} {x.get('usuario') or '?'} "
-                                                 + (f"+{float(x['entrada']):g}" if (x.get('entrada') or 0) > 0 else f"-{float(x['saida']):g}")
-                                                 + (f" ({x['obs'][:40]})" if x.get("obs") else "") for t, x in man[:8])
+                                     + "; ".join(_linha_lanc(t, x) for t, x in man[:8])
                                      + ". Pergunte a quem lançou: saída na mão que não aconteceu (ou entrada sem mercadoria) dá exatamente esse tipo de diferença."})
 
         if sem:
@@ -1198,7 +1230,7 @@ def investigar(sku, divergencia_id=None, leve=False):
                                          f"(desde {fontes['janela']['de'][:10]}): pode ser saída sem bip (retirada manual, amostra, quebra) ou contagem errada."})
     # Principal = a causa da diferença do galpão; pistas e o Full (separado) vão pro fim.
     LOCAL = ORIGEM | DOBRO | {"SEM_EXPLICACAO"}
-    ORDEM_FIM = {"UNIDADE_ERRADA": -6, "RECONTAGEM": -5, "CAUSAS_A_MAIS": -4, "BLING_NEGATIVO": -3, "LANCAMENTO_MANUAL": -2, "BALANCO": -1,
+    ORDEM_FIM = {"UNIDADE_ERRADA": -7, "RECONTAGEM": -6, "CAUSAS_A_MAIS": -5, "BLING_NEGATIVO": -4, "TRANSFERENCIA": -3, "LANCAMENTO_MANUAL": -2, "BALANCO": -1,
                  "BAIXA_DUPLICADA_SUSPEITA": 0, "ENTRADA_DUPLICADA_SUSPEITA": 0, "LOTES_X_SALDO": 1, "KIT": 2, "FULL_ML": 3, "FULL_NEGATIVO": 4}
     achados.sort(key=lambda a: (0, -abs(float(a.get("qtd") or 0))) if a["tipo"] in ORIGEM | DOBRO
                  else (1, 0) if a["tipo"] == "SEM_EXPLICACAO" else (2, ORDEM_FIM.get(a["tipo"], 0)))
@@ -1253,7 +1285,7 @@ def _veredito(dif, explicado, achados, recont):
     if sem and sem.get("bate_pista"):
         return v("AJUSTAR_BLING", "alta", f"A sobra de {resto:+g} bate com o Bling que ficou negativo (entrada que nunca foi lançada): a contagem está certa.{antes}{fim}")
     if confirmou:
-        man = " Veja também os lançamentos manuais listados." if "LANCAMENTO_MANUAL" in t else ""
+        man = " Veja também os lançamentos manuais/transferências listados." if ("LANCAMENTO_MANUAL" in t or "TRANSFERENCIA" in t) else ""
         return v("AJUSTAR_BLING", "média", f"Recontado e deu o mesmo ({d_:g}); nenhum registro explica {resto:+g}: a diferença é real.{antes}{fim}{man}")
     if recont is not None and a_ > 0:
         return v("RECONTAR", "baixa", f"As duas contagens não bateram entre si ({a_:g} e {d_:g}): conte de novo com calma antes de mexer no Bling.")
@@ -1290,6 +1322,8 @@ def _sugestao(achados, real_full, full_neg):
         s.append("Pedido baixou o estoque em dobro: estornar a saída repetida no Bling (ou usar 'Ajustar no Bling' só para essas unidades).")
     if "ENTRADA_DUPLICADA" in tipos:
         s.append("Nota entrou em dobro: estornar a entrada repetida no Bling (ou 'Ajustar no Bling' só para essas unidades).")
+    if "TRANSFERENCIA" in tipos:
+        s.append("Transferências pra outro depósito: se o produto está na prateleira, transferir de volta pro Local.")
     if "LANCAMENTO_MANUAL" in tipos:
         s.append("Perguntar a quem fez os lançamentos manuais listados o que foi.")
     if "BALANCO" in tipos:
@@ -1489,11 +1523,23 @@ if __name__ == "__main__":                                 # python investigar_r
         if not row:
             print(f"[INVESTIGA] laudo {sys.argv[2]} não existe", flush=True); sys.exit(2)
         _rodar(dict(row))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "--lanc":   # mostra 3 lançamentos crus do Bling (ver os campos que ele manda)
+        sys.path.insert(0, BASE_DIR)
+        _bs = _bling()
+        _pid, _det = _produto(_bs, sys.argv[2])
+        _l = _lancamentos_bling(_pid, _deposito_local(), datetime.now(BRT) - timedelta(days=DIAS), bruto=True)
+        print(f"{len(_l)} lançamento(s) de {_det.get('nome')}. Os 3 mais recentes, como o Bling manda:")
+        print(json.dumps([x.get("_bruto") for x in _l[:3]], ensure_ascii=False, indent=1, default=str))
     elif len(sys.argv) >= 3 and sys.argv[1] == "--sku":    # investiga um SKU agora, sem fila (teste)
         sys.path.insert(0, BASE_DIR)
         _tabelas()
         with db_session() as c:
-            lid = pedir(c, sys.argv[2], None, None, "cli")
+            _kk = str(sys.argv[2]).strip().lower().lstrip("0")
+            _dv = c.execute("SELECT id, contado, bling FROM inv_divergencia WHERE LTRIM(LOWER(sku),'0')=? AND status IN ('aberta','recontar') "
+                            "ORDER BY id DESC LIMIT 1", (_kk,)).fetchone()
+            print(f"[INVESTIGA] divergência {_dv['id']} (contado {_dv['contado']:g} x Bling {_dv['bling'] if _dv['bling'] is not None else '?'})" if _dv
+                  else "[INVESTIGA] sem divergência aberta desse produto: investiga sem contagem", flush=True)
+            lid = pedir(c, sys.argv[2], None, _dv["id"] if _dv else None, "cli")
             row = dict(c.execute("SELECT * FROM inv_laudo WHERE id=?", (lid,)).fetchone())
         _rodar(row)
         with db_session() as c:
@@ -1555,7 +1601,7 @@ if __name__ == "__main__":                                 # python investigar_r
                 g = "explicado"
             dif = j.get("dif")
             causas = "; ".join(f"{a['tipo']} {float(a.get('qtd') or 0):+g}" for a in ach if a.get("tipo") in CAUSAS_CONCRETAS)
-            pistas = "; ".join(f"{a['tipo']} {float(a.get('qtd') or 0):+g}" for a in ach if a.get("tipo") in ("BLING_NEGATIVO", "BALANCO", "BAIXA_DUPLICADA_SUSPEITA", "ENTRADA_DUPLICADA_SUSPEITA", "LANCAMENTO_MANUAL", "UNIDADE_ERRADA", "CAUSAS_A_MAIS"))
+            pistas = "; ".join(f"{a['tipo']} {float(a.get('qtd') or 0):+g}" for a in ach if a.get("tipo") in ("BLING_NEGATIVO", "BALANCO", "BAIXA_DUPLICADA_SUSPEITA", "ENTRADA_DUPLICADA_SUSPEITA", "LANCAMENTO_MANUAL", "TRANSFERENCIA", "UNIDADE_ERRADA", "CAUSAS_A_MAIS"))
             ver = j.get("veredito") or {}
             linha = {"grupo": g, "acao": ver.get("rotulo") or "", "confianca": ver.get("nivel") or "",
                      "divergencia": r["id"], "sku": r["sku"], "produto": (r["nome"] or "")[:80], "contado": r["contado"],
