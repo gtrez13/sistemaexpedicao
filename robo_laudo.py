@@ -18,6 +18,11 @@ sys.path.insert(0, BASE)
 os.chdir(BASE)
 import warnings
 warnings.filterwarnings("ignore")
+try:                       # sem isso o banco cai no SQLite local em vez do Postgres do WMS (07/12: "nenhum laudo")
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(BASE, ".env"))
+except Exception:
+    pass
 
 COR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 W = max(60, min(110, shutil.get_terminal_size((100, 30)).columns - 2))
@@ -197,7 +202,8 @@ def main():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     kz = re.sub(r"[^A-Z0-9]", "", sku.upper())
     with db_session() as cx:
-        r = cx.execute("SELECT * FROM inv_laudo WHERE sku_key=? AND status IN ('pronto','erro') ORDER BY id DESC LIMIT 1", (kz,)).fetchone()
+        r = cx.execute("SELECT * FROM inv_laudo WHERE (sku_key=? OR UPPER(sku)=?) AND status IN ('pronto','erro') ORDER BY id DESC LIMIT 1",
+                       (kz, sku.upper())).fetchone()
     if not r:
         print(c(f"Nenhum laudo do SKU {sku}. Rode com --novo para investigar agora.", AMAR))
         return
