@@ -225,7 +225,7 @@ def ligar_worker():
 
 AUTO = (os.environ.get("INV_INVESTIGA_AUTO", "1") or "1").strip() not in ("0", "false", "False")
 AUTO_MAX = float(os.environ.get("INV_INVESTIGA_AUTO_MAX", "50") or 50)      # não resolve sozinho diferença maior que isso
-CAUSAS_CONCRETAS = {"VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO", "BAIXA_DUPLICADA",
+CAUSAS_CONCRETAS = {"VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "DEVOLUCAO_ML_SEM_REGISTRO", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO", "BAIXA_DUPLICADA",
                     "REMESSA_FULL_SEM_NF", "ENTRADA_DUPLICADA", "RECEBIMENTO_A_MENOS", "PEDIDO_CANCELADO_COM_BAIXA"}
 
 
@@ -343,7 +343,7 @@ def _saldos(bs, pid):
 
 def _lotes_bling(c, sku):
     try:
-        rows = c.execute("SELECT lote, validade, saldo FROM fefo_lote WHERE sku_key=?", (_key(sku),)).fetchall()
+        rows = c.execute("SELECT lote, validade, saldo FROM fefo_lote WHERE UPPER(sku_key)=?", (_key(sku),)).fetchall()
         return [dict(r) for r in rows]
     except Exception:
         return []
@@ -354,7 +354,7 @@ def _kits_que_usam(bs, pid, sku):
     out = []
     try:
         with db_session() as c:
-            r = c.execute("SELECT dados FROM receb_kits WHERE sku_key=?", (_key(sku),)).fetchone()
+            r = c.execute("SELECT dados FROM receb_kits WHERE UPPER(sku_key)=?", (_key(sku),)).fetchone()
             if r and r["dados"]:
                 for k in json.loads(r["dados"]):
                     out.append({"sku": k.get("sku"), "nome": k.get("nome"), "qtd": k.get("qtd")})
@@ -705,13 +705,13 @@ def _wms_entradas(c, sku, desde_ts):
     e depois achado; e o contrário: 'não achado' confirmado (Bling já foi zerado)."""
     out = {"devolucoes": [], "recebimento": [], "nao_achado": []}
     try:
-        rows = c.execute("""SELECT id, numero_venda, loja, qtd, status, data_recebimento, nf_dev_numero, nf_dev_situacao, volta_estoque, destino, criado_em
-                              FROM devolucoes WHERE sku_key=? AND criado_em >= ? ORDER BY criado_em DESC LIMIT 100""", (_key(sku), desde_ts)).fetchall()
+        rows = c.execute("""SELECT id, numero_venda, loja, qtd, status, data_recebimento, nf_dev_numero, nf_dev_situacao, volta_estoque, destino, criado_em, ml_claim_id
+                              FROM devolucoes WHERE UPPER(sku_key)=? AND criado_em >= ? ORDER BY criado_em DESC LIMIT 100""", (_key(sku), desde_ts)).fetchall()
         for r in rows:
             r = dict(r)
             sem_nf = not (r.get("nf_dev_numero") or "") or str(r.get("nf_dev_situacao") or "").lower() in ("", "pendente", "rejeitada", "erro")
             out["devolucoes"].append({"id": r["id"], "venda": r["numero_venda"], "loja": r["loja"], "qtd": float(r["qtd"] or 0), "status": r["status"],
-                                      "ts": _ts(r.get("data_recebimento")) or _ts(r.get("criado_em")),
+                                      "ts": _ts(r.get("data_recebimento")) or _ts(r.get("criado_em")), "claim": r.get("ml_claim_id"),
                                       "recebida_em": r["data_recebimento"], "nf": r.get("nf_dev_numero"), "nf_situacao": r.get("nf_dev_situacao"),
                                       "sem_nf": sem_nf, "volta_estoque": r.get("volta_estoque"), "destino": r.get("destino")})
     except Exception as e:
@@ -728,7 +728,7 @@ def _wms_entradas(c, sku, desde_ts):
         out["erro_recebimento"] = str(e)[:120]
     try:
         rows = c.execute("""SELECT id, qtd, ml_id, estoque_bling, status, reportado_por, reportado_em, parecer, decidido_por FROM nao_achado
-                             WHERE sku_key=? AND reportado_em >= ? ORDER BY reportado_em DESC LIMIT 50""", (_key(sku), desde_ts)).fetchall()
+                             WHERE UPPER(sku_key)=? AND reportado_em >= ? ORDER BY reportado_em DESC LIMIT 50""", (_key(sku), desde_ts)).fetchall()
         for r in rows:
             r = dict(r)
             out["nao_achado"].append({"id": r["id"], "qtd": float(r["qtd"] or 0), "pedido": r["ml_id"], "bling_antes": r["estoque_bling"], "status": r["status"],
@@ -740,11 +740,194 @@ def _wms_entradas(c, sku, desde_ts):
     return out
 
 
+# ─────────────────────────── devoluções: ML x WMS x Bling, e a correção ───────────────────────────
+CORRIGIR = (os.environ.get("INV_ROBO_CORRIGIR", "1") or "1").strip() not in ("0", "false", "False")   # o robô corrige devolução sozinho
+ML_DEV_DIAS = int(os.environ.get("INV_ML_DEV_DIAS", "120") or 120)
+
+
+def _dv():
+    import devolucoes_routes as DV
+    return DV
+
+
+def _ml_claims(ml):
+    """Todas as reclamações (abertas + fechadas) da conta, últimas ML_DEV_DIAS: [{id, order, status, em}]. Cache 2 h."""
+    cache = _cache_get("ml_claims", 2 * 3600)
+    if cache is not None:
+        return cache
+    corte = (datetime.now(BRT) - timedelta(days=ML_DEV_DIAS)).strftime("%Y-%m-%d")
+    out = []
+    for st in ("opened", "closed"):
+        off = 0
+        while off < 1000:
+            r = _ml_get(ml, "/post-purchase/v1/claims/search", {"status": st, "limit": 50, "offset": off})
+            if r is None or r.status_code != 200:
+                raise _CotaML() if (r is not None and r.status_code == 429) else RuntimeError(f"claims {st}: HTTP {getattr(r, 'status_code', '?')}")
+            pg = (r.json() or {}).get("data") or []
+            vel = False
+            for c in pg:
+                if c.get("resource") != "order":
+                    continue
+                if str(c.get("date_created") or "")[:10] < corte:
+                    vel = True
+                    continue
+                out.append({"id": str(c.get("id")), "order": str(c.get("resource_id")), "status": c.get("status"),
+                            "em": str(c.get("date_created") or "")[:10], "reason": c.get("reason_id")})
+            off += 50
+            if len(pg) < 50 or vel:
+                break
+            time.sleep(0.2)
+    _cache_set("ml_claims", out)
+    return out
+
+
+def _ml_retorno(ml, cid):
+    """Envio de volta da reclamação: {tem, destino, status}. Cache 7 d (uma chamada por reclamação)."""
+    cache = _cache_get(f"ml_ret:{cid}", 7 * 86400)
+    if cache is not None:
+        return cache
+    r = _ml_get(ml, f"/post-purchase/v2/claims/{cid}/returns")
+    if r is None:
+        return None
+    if r.status_code == 404:
+        out = {"tem": False, "destino": "", "status": None}
+    elif r.status_code == 200:
+        tem, destino, st = _dv()._destino_da_devolucao(r.json() or {})
+        out = {"tem": tem, "destino": destino, "status": st}
+    else:
+        return None
+    _cache_set(f"ml_ret:{cid}", out)
+    return out
+
+
+def _devolucoes_ml(ml, sku, pedidos, ent):
+    """Devolução que existe no MERCADO LIVRE (caixa voltou pro galpão) e o WMS não registrou -> [{claim, venda, qtd, em}].
+    Cruza as reclamações da conta com os pedidos desse SKU que o WMS expediu."""
+    if not ml or not pedidos:
+        return [], None
+    try:
+        claims = _ml_claims(ml)
+    except _CotaML:
+        return [], "cota do ML: não conferi as devoluções no Mercado Livre"
+    except Exception as e:
+        return [], f"reclamações do ML: {e}"[:120]
+    por_pedido = {str(p["pedido"]): p for p in pedidos if p.get("pedido")}
+    conhecidas = {str(d.get("claim") or "") for d in ent["devolucoes"]} | {str(d.get("venda") or "") for d in ent["devolucoes"]}
+    out, n = [], 0
+    try:
+        for c in claims:
+            if c["order"] not in por_pedido or c["id"] in conhecidas or c["order"] in conhecidas:
+                continue
+            if n >= 12:
+                break
+            n += 1
+            ret = _ml_retorno(ml, c["id"])
+            if not ret or not ret["tem"] or ret["destino"] == "warehouse" or ret["status"] in _dv().EM_TRANSITO:
+                continue
+            p = por_pedido[c["order"]]
+            out.append({"claim": c["id"], "venda": c["order"], "qtd": float(p.get("qtd") or 0), "em": c["em"], "status_envio": ret["status"]})
+    except _CotaML:
+        return out, "cota do ML no meio das devoluções: conferi só parte"
+    return out, None
+
+
+def _corrigir_devolucoes(sku, sem_registro, sem_nf):
+    """A correção automática (Biel 07/12: 'tem que seguir com a correção no próprio sistema'):
+      1) devolução do ML que o WMS não tinha -> registra no WMS (mesma importação da tela Devoluções); o galpão ainda
+         precisa conferir na prancheta (bipar) antes da nota.
+      2) devolução recebida, bipada, produto bom (vai pro Local) e sem NF -> gera a NF de devolução no Bling pelo MESMO
+         fluxo do botão da tela (prévia tem que passar limpa; SEFAZ segue a regra NF_DEV_ENVIAR_AUTO). Tudo fica no
+         histórico da devolução (devolucao_nf_log, por='ROBO').
+    -> lista de ações [{o_que, devolucao, venda, ok, msg, nf}]"""
+    acoes = []
+    DV = _dv()
+    for d in sem_registro:
+        a = {"o_que": "registrar devolução do ML no WMS", "venda": d["venda"], "claim": d["claim"], "ok": False, "msg": ""}
+        if not CORRIGIR:
+            a["msg"] = "correção automática desligada (INV_ROBO_CORRIGIR=0)"
+        else:
+            try:
+                r = DV.importar_do_ml(so_venda=d["venda"], pausa=0.2)
+                a["ok"] = bool(r.get("ok")) and bool(r.get("devolucao_id"))
+                a["devolucao"] = r.get("devolucao_id")
+                a["msg"] = (r.get("msg") or r.get("erro") or "")[:200]
+            except Exception as e:
+                a["msg"] = f"{type(e).__name__}: {e}"[:200]
+        acoes.append(a)
+    for d in sem_nf:
+        did = d["id"]
+        a = {"o_que": "gerar NF de devolução no Bling", "devolucao": did, "venda": d["venda"], "ok": False, "msg": ""}
+        acoes.append(a)
+        if not CORRIGIR:
+            a["msg"] = "correção automática desligada (INV_ROBO_CORRIGIR=0)"
+            continue
+        try:
+            with db_session() as c:
+                r = c.execute("SELECT * FROM devolucoes WHERE id=?", (did,)).fetchone()
+            if not r:
+                a["msg"] = "devolução não existe mais"
+                continue
+            if r["nf_dev_numero"] or r["nf_dev_id"]:
+                a["ok"], a["nf"], a["msg"] = True, r["nf_dev_numero"] or r["nf_dev_id"], "já tinha nota"
+                continue
+            if DV._rodando(r):
+                a["msg"] = "alguém já está gerando a nota agora"
+                continue
+            if not r["bipado"] or not r["chegada"]:
+                a["msg"] = "falta o galpão conferir na prancheta (bipar e marcar como chegou) — o robô não gera nota sem isso"
+                continue
+            sug = DV._deposito_sugerido(r)
+            if sug != "LOCAL":
+                a["msg"] = ("produto com problema: vai pra Defeitos/Garantia, não volta pro Local (o operador decide na tela)" if sug == "DEFEITOS"
+                            else "o operador precisa escolher o depósito (caixa danificada / usado): não é automático")
+                continue
+            plano = DV._plano_nf_dev(r, "LOCAL")
+            ruim = [x for x in plano["pontos"] if x["ok"] is not True]
+            if plano.get("bloqueio") or ruim:
+                a["msg"] = "prévia da nota não passou limpa: " + "; ".join(f"{x['item']}: {x['detalhe']}" for x in ruim[:3])[:220]
+                continue
+            DV._nf_log(did, "robô investigador: gerando a nota", True, "wms", None, f"divergência do inventário no SKU {sku}", por="ROBO")
+            DV._job_nf_dev(did, "LOCAL", "ROBO")
+            with db_session() as c:
+                r2 = c.execute("SELECT nf_dev_numero, nf_dev_id, nf_dev_situacao, nf_dev_msg, nf_dev_etapa FROM devolucoes WHERE id=?", (did,)).fetchone()
+            if r2 and (r2["nf_dev_numero"] or r2["nf_dev_id"]):
+                a["ok"], a["nf"] = True, r2["nf_dev_numero"] or r2["nf_dev_id"]
+                a["msg"] = f"NF {a['nf']} ({r2['nf_dev_situacao'] or 'criada'}): {r2['nf_dev_msg'] or ''}"[:220]
+            else:
+                a["msg"] = f"não gerou: {(r2['nf_dev_msg'] if r2 else '') or 'sem retorno'}"[:220]
+        except Exception as e:
+            a["msg"] = f"{type(e).__name__}: {e}"[:200]
+    return acoes
+
+
+def _historico_devolucoes(c, sku):
+    """Todas as devoluções do SKU com o que aconteceu em cada uma (pra 'ver o histórico')."""
+    out = []
+    try:
+        rows = c.execute("SELECT * FROM devolucoes WHERE UPPER(sku_key)=? ORDER BY id DESC LIMIT 40", (_key(sku),)).fetchall()
+    except Exception:
+        return out
+    for r in rows:
+        r = dict(r)
+        robo = []
+        try:
+            robo = [f"{_dia(x['em'])} {x['acao']}: {'ok' if x['ok'] else 'falhou'} {x['mensagem'] or ''}"[:140]
+                    for x in c.execute("SELECT acao, ok, mensagem, em FROM devolucao_nf_log WHERE devolucao_id=? AND por='ROBO' ORDER BY id DESC LIMIT 5", (r["id"],)).fetchall()]
+        except Exception:
+            pass
+        out.append({"id": r["id"], "venda": r.get("numero_venda"), "loja": r.get("loja"), "qtd": r.get("qtd"), "status": r.get("status"),
+                    "recebida_em": r.get("data_recebimento"), "bipado": bool(r.get("bipado")), "chegada": r.get("chegada"),
+                    "volta_estoque": r.get("volta_estoque"), "nf": r.get("nf_dev_numero"), "nf_situacao": r.get("nf_dev_situacao"),
+                    "nf_por": r.get("nf_dev_por"), "nf_em": _dia(r.get("nf_dev_em")) if r.get("nf_dev_em") else None,
+                    "origem": r.get("responsavel"), "criada_em": _dia(_ts(r.get("criado_em"))), "robo": robo})
+    return out
+
+
 # ─────────────────────────── a investigação ───────────────────────────
-ORIGEM = {"VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO", "REMESSA_FULL_SEM_NF",
-          "PEDIDO_CANCELADO_COM_BAIXA"}                                                                       # corrige pela origem
+ORIGEM = {"VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "DEVOLUCAO_ML_SEM_REGISTRO", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO",
+          "REMESSA_FULL_SEM_NF", "PEDIDO_CANCELADO_COM_BAIXA"}                                                                       # corrige pela origem
 DOBRO = {"BAIXA_DUPLICADA", "ENTRADA_DUPLICADA", "RECEBIMENTO_A_MENOS"}                                       # Bling lançou a mais
-CURTO = {"VENDA_SEM_BAIXA": "venda sem baixa", "DEVOLUCAO_SEM_NF": "devolução sem NF", "RECEBIMENTO_SEM_ENTRADA": "entrada da NF não lançada",
+CURTO = {"VENDA_SEM_BAIXA": "venda sem baixa", "DEVOLUCAO_SEM_NF": "devolução sem NF", "DEVOLUCAO_ML_SEM_REGISTRO": "devolução do ML fora do WMS", "RECEBIMENTO_SEM_ENTRADA": "entrada da NF não lançada",
          "NAO_ACHADO": "'não achado' que zerou o Bling", "REMESSA_FULL_SEM_NF": "remessa Full sem NF", "BAIXA_DUPLICADA": "pedido baixou em dobro",
          "ENTRADA_DUPLICADA": "nota entrou em dobro", "RECEBIMENTO_A_MENOS": "nota entrou inteira e chegou menos",
          "PEDIDO_CANCELADO_COM_BAIXA": "pedido cancelado que baixou o Bling"}
@@ -1279,12 +1462,43 @@ def investigar(sku, divergencia_id=None, leve=False):
     dev_full = [d for d in ent["devolucoes"] if str(d.get("status") or "") == "armazem_ml"]
     if dev_full:
         fontes["devolucoes_no_full"] = dev_full
+    # devolução que o MERCADO LIVRE tem e o WMS não (Biel 07/12: "primeira coisa é ver se tem devolução no Meli sem nota")
+    ml_sem_reg, aviso_ml = [], None
+    if not leve:
+        ml_sem_reg, aviso_ml = _devolucoes_ml(_ml(), sku, saidas["pedidos"], ent)
+        if aviso_ml:
+            avisos.append(aviso_ml)
+    fontes["devolucoes_ml_sem_registro"] = ml_sem_reg
+    if ml_sem_reg:
+        q = sum(d["qtd"] for d in ml_sem_reg)
+        achados.append({"tipo": "DEVOLUCAO_ML_SEM_REGISTRO", "qtd": q, "grave": True,
+                        "texto": f"{len(ml_sem_reg)} devolução(ões) no Mercado Livre que voltaram pro galpão ({q:g} un.) e o WMS NÃO registrou: "
+                                 + ", ".join(f"venda {d['venda']} ({d['em']}, {d['qtd']:g}, envio {d.get('status_envio') or '?'})" for d in ml_sem_reg[:8])
+                                 + ". Sem registro não tem prancheta nem NF de devolução: o Bling nunca recebeu essas unidades de volta."})
     if dev_sem_nf:
         q = sum(d["qtd"] for d in dev_sem_nf)
         achados.append({"tipo": "DEVOLUCAO_SEM_NF", "qtd": q, "grave": True,
                         "texto": f"{len(dev_sem_nf)} devolução(ões) chegaram no galpão ({q:g} un.) sem nota de devolução no Bling: "
                                  + ", ".join(f"venda {d['venda']} ({d['loja'] or '?'}, {d['qtd']:g}, {d.get('recebida_em') or 'sem data'})" for d in dev_sem_nf[:8])
                                  + ". O produto está na prateleira e o Bling não sabe: gerar a NF de devolução (tela Devoluções) ou lançar a entrada."})
+    # a correção
+    acoes = []
+    if (ml_sem_reg or dev_sem_nf) and not leve:
+        acoes = _corrigir_devolucoes(sku, ml_sem_reg, dev_sem_nf)
+        for a in achados:
+            if a["tipo"] in ("DEVOLUCAO_SEM_NF", "DEVOLUCAO_ML_SEM_REGISTRO"):
+                minhas = [x for x in acoes if (x["o_que"].startswith("gerar") if a["tipo"] == "DEVOLUCAO_SEM_NF" else x["o_que"].startswith("registrar"))]
+                ok_ = [x for x in minhas if x["ok"]]
+                if ok_:
+                    a["texto"] += " ROBÔ CORRIGIU: " + "; ".join(
+                        (f"NF {x.get('nf')} gerada (devolução #{x.get('devolucao')})" if x["o_que"].startswith("gerar")
+                         else f"devolução #{x.get('devolucao')} registrada no WMS (venda {x['venda']}) — falta conferir na prancheta") for x in ok_)
+                    if a["tipo"] == "DEVOLUCAO_SEM_NF":
+                        a["corrigido"] = True            # registrar no WMS é meio caminho: a NF só sai depois da prancheta
+                falt = [x for x in minhas if not x["ok"]]
+                if falt:
+                    a["texto"] += " PARA O OPERADOR: " + "; ".join(f"venda {x['venda']}: {x['msg']}" for x in falt[:4])
+    fontes["historico_devolucoes"] = _sessao(_historico_devolucoes, sku, padrao=[])
     rec_sem = _jan([r for r in ent["recebimento"] if r["conferida"] > 0 and not r["entrada_feita"]], "recebimento")
     if rec_sem:
         q = sum(r["conferida"] for r in rec_sem)
@@ -1332,7 +1546,7 @@ def investigar(sku, divergencia_id=None, leve=False):
     LOCAL = ORIGEM | DOBRO | {"SEM_EXPLICACAO"}
     ORDEM_FIM = {"UNIDADE_ERRADA": -7, "RECONTAGEM": -6, "CAUSAS_A_MAIS": -5, "BLING_NEGATIVO": -4, "BAIXA_SEM_EXPEDICAO": -4, "ENTRADA_SEM_CONFERENCIA": -4, "TRANSFERENCIA": -3, "LANCAMENTO_MANUAL": -2, "BALANCO": -1,
                  "BAIXA_DUPLICADA_SUSPEITA": 0, "ENTRADA_DUPLICADA_SUSPEITA": 0, "LOTES_X_SALDO": 1, "KIT": 2, "FULL_ML": 3, "FULL_NEGATIVO": 4}
-    achados.sort(key=lambda a: (0, -abs(float(a.get("qtd") or 0))) if a["tipo"] in ORIGEM | DOBRO
+    achados.sort(key=lambda a: (0, 0 if a["tipo"].startswith("DEVOLUCAO") else 1, -abs(float(a.get("qtd") or 0))) if a["tipo"] in ORIGEM | DOBRO
                  else (1, 0) if a["tipo"] == "SEM_EXPLICACAO" else (2, ORDEM_FIM.get(a["tipo"], 0)))
     if full_neg and real_full is not None:
         for a in achados:
@@ -1347,11 +1561,11 @@ def investigar(sku, divergencia_id=None, leve=False):
                   + (f"; principal: {graves[0]['tipo']}" if graves else "") + (f"; {len(avisos)} aviso(s)" if avisos else ""))
     return {"sku": sku, "nome": nome, "produto_id": pid, "dias": DIAS, "em": datetime.now(BRT).isoformat(),
             "dif": dif, "explicado": explicado if dif is not None else None, "resumo": resumo, "veredito": ver,
-            "achados": achados, "avisos": avisos, "fontes": fontes,
+            "achados": achados, "avisos": avisos, "fontes": fontes, "acoes": acoes,
             "sugestao": _sugestao(achados, real_full, full_neg)}
 
 
-ROTULO_ACAO = {"BATEU": "Bateu", "CORRIGIR_NA_ORIGEM": "Corrigir na origem", "AJUSTAR_BLING": "Ajustar no Bling",
+ROTULO_ACAO = {"BATEU": "Bateu", "CORRIGIDO": "Corrigido pelo robô", "CORRIGIR_NA_ORIGEM": "Corrigir na origem", "AJUSTAR_BLING": "Ajustar no Bling",
                "RECONTAR": "Recontar", "RECONTAR_UNIDADE": "Recontar em unidades", "VER": "Ver achados"}
 
 
@@ -1370,12 +1584,18 @@ def _veredito(dif, explicado, achados, recont):
     causas = [a for a in achados if a["tipo"] in ORIGEM | DOBRO]
     lista = ", ".join(f"{CURTO[a['tipo']]} {float(a['qtd']):+g}" for a in causas)
     resto = dif - (explicado or 0)
+    if causas and abs(resto) < 1 and all(a.get("corrigido") for a in causas):
+        return v("CORRIGIDO", "alta", f"Explicado e corrigido pelo robô: {lista}. O Bling recebe as unidades pela NF; a divergência fecha sozinha na próxima conferência.")
     if causas and abs(resto) < 1:
         extra = " (as causas somam mais que a diferença: confira cada uma)" if "CAUSAS_A_MAIS" in t else ""
         if all(a["tipo"] in DOBRO for a in causas):
             return v("AJUSTAR_BLING", "alta" if not extra else "média", f"Explicado: {lista}{extra}. O Bling lançou a mais: 'Ajustar no Bling' resolve.")
+        op = any("PARA O OPERADOR" in (a.get("texto") or "") for a in causas)
+        fez = any("ROBÔ CORRIGIU" in (a.get("texto") or "") for a in causas)
         return v("CORRIGIR_NA_ORIGEM", "alta" if not extra else "média",
-                 f"Explicado: {lista}{extra}. Corrija pela origem; não use 'Ajustar no Bling' nessas unidades (contaria 2x).")
+                 f"Explicado: {lista}{extra}. " + ("O robô já fez a parte dele; " if fez else "")
+                 + ("o que falta está marcado em PARA O OPERADOR no achado. " if op else "Corrija pela origem. ")
+                 + "Não use 'Ajustar no Bling' nessas unidades (contaria 2x).")
     antes = f" Primeiro corrija pela origem: {lista}." if causas else ""
     # 07/12: pista que bate certinho com o que sobrou -> o veredito aponta pra ela (efeito no galpão: o contrário do efeito no Bling)
     bate = []
@@ -1417,8 +1637,13 @@ def _sugestao(achados, real_full, full_neg):
     if "REMESSA_FULL_SEM_NF" in tipos:
         s.append("Emitir a NF de remessa pro Full das remessas listadas (o Local baixa sozinho).")
         corrige_na_origem = True
+    if "DEVOLUCAO_ML_SEM_REGISTRO" in tipos:
+        s.append("Devolução do ML que o WMS não tinha: o robô registra; o galpão confere na prancheta e aí sai a NF de devolução.")
+        corrige_na_origem = True
     if "DEVOLUCAO_SEM_NF" in tipos:
-        s.append("Gerar a NF de devolução no Bling pela tela Devoluções (o estoque volta sozinho).")
+        corrigida = any(a["tipo"] == "DEVOLUCAO_SEM_NF" and a.get("corrigido") for a in achados)
+        s.append("NF de devolução gerada pelo robô: confira no Bling e deixe a divergência fechar sozinha na próxima conferência." if corrigida
+                 else "Gerar a NF de devolução no Bling pela tela Devoluções (o estoque volta sozinho).")
         corrige_na_origem = True
     if "RECEBIMENTO_SEM_ENTRADA" in tipos:
         s.append("Terminar a entrada da NF no Recebimento (o estoque entra sozinho).")
@@ -1725,7 +1950,8 @@ if __name__ == "__main__":                                 # python investigar_r
                      "explicado": j.get("explicado"), "sem_explicacao": float(sem.get("qtd") or 0) if sem else 0,
                      "causas_achadas": causas, "pistas": pistas, "contou": r["contado_por"] or "",
                      "situacao_laudo": r["lst"] or "sem laudo", "erro": (r["erro"] or "")[:150],
-                     "veredito": (ver.get("texto") or "")[:300], "sugestao": " | ".join(j.get("sugestao") or [])[:400]}
+                     "veredito": (ver.get("texto") or "")[:300], "robo_fez": " | ".join(f"{a['o_que']} {'OK' if a['ok'] else 'NÃO'}: {a['msg']}" for a in (j.get("acoes") or []))[:400],
+                     "sugestao": " | ".join(j.get("sugestao") or [])[:400]}
             grupos[g].append(linha)
             linhas.append(linha)
         pasta = os.path.join(BASE_DIR, "downloads", "investigar")
