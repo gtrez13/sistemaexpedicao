@@ -172,7 +172,7 @@ def _worker():
                 _enfileirar_divergencias_abertas()
             with db_session() as c:
                 # pedido na tela (botão Investigar) passa na frente da rodada em lote
-                r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY CASE WHEN pedido_por LIKE 'LOTE%' THEN 1 ELSE 0 END, criado_em, id LIMIT 1").fetchone()
+                r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY CASE WHEN pedido_por IN ('LOTE','LOTE_COMPLETO') THEN 1 ELSE 0 END, criado_em, id LIMIT 1").fetchone()
                 if r:
                     c.execute("UPDATE inv_laudo SET status='rodando', comecou_em=? WHERE id=?", (_agora(), r["id"]))
                 # investigação travada há mais de 20 min (processo morreu): volta para a fila uma vez
@@ -1959,7 +1959,7 @@ if __name__ == "__main__":                                 # python investigar_r
         import csv
         with db_session() as c:
             st = {r["status"]: int(r["n"]) for r in c.execute(
-                "SELECT status, COUNT(*) AS n FROM inv_laudo WHERE pedido_por LIKE 'LOTE%' AND criado_em >= ? GROUP BY status", (_agora() - 2 * 86400,)).fetchall()}
+                "SELECT status, COUNT(*) AS n FROM inv_laudo WHERE pedido_por IN ('LOTE','LOTE_COMPLETO') AND criado_em >= ? GROUP BY status", (_agora() - 2 * 86400,)).fetchall()}
             rows = c.execute("""SELECT d.id, d.sku, d.nome, d.contado, d.separados, d.bling, d.contado_por, l.status AS lst, l.resumo, l.laudo, l.erro
                                   FROM inv_divergencia d
                                   LEFT JOIN inv_laudo l ON l.id = (SELECT MAX(id) FROM inv_laudo x WHERE x.divergencia_id = d.id)
