@@ -583,8 +583,9 @@ def _pc_por_descricao(it, pc_itens, grupos_nf=None):
     k = _desc_key(it.get("descricao"))
     if len(k) < 6:
         return None
-    def bate(a, b):   # igual, ou uma começa com a outra (pedido com observação depois do nome)
-        return a == b or (len(a) >= 12 and len(b) >= 12 and (a.startswith(b) or b.startswith(a)))
+    def bate(a, b):   # igual, ou uma começa com a outra (pedido com observação depois do nome; 07/12: 'FRUTOSAMINA' x 'FRUTOSAMINA (80 ML)')
+        curto, longo = sorted((a, b), key=len)
+        return a == b or (len(curto) >= 8 and longo.startswith(curto))
     cands = [x for x in pc_itens if bate(_desc_key(x.get("descricao")), k)]
     if len(cands) != 1:
         return None
@@ -626,6 +627,11 @@ def _grupos(itens_nf, pc):
         if not g:   # 3) mesma DESCRIÇÃO, única dos dois lados (27/11)
             g = next((g for g in grupos if not g["pc"] and not any(o.get("sku") for o in g["nf"])
                       and _pc_por_descricao(g["nf"][0], (pc or {}).get("itens") or [], grupos) is x), None)
+        if not g:   # 4) 07/12 (pedido 3336): item da nota com SKU que NÃO é o do pedido (pegou o código do fornecedor como SKU)
+            #          mas o nome é o mesmo, único dos dois lados -> casa pelo nome e marca o SKU em conflito
+            g = next((g for g in grupos if not g["pc"] and _pc_por_descricao(g["nf"][0], (pc or {}).get("itens") or [], grupos) is x), None)
+            if g and x.get("sku"):
+                g["sku_conflito"] = x["sku"]
         if g:
             g["pc"].append(x)
         else:
@@ -679,7 +685,7 @@ def _comparacao(d: dict) -> dict | None:
         linhas.append({"n_item": nums[0], "n_itens": nums, "descricao": desc, "sku": it0.get("sku"), "qtd_nf": n["q_nf"], "qtd_pc": n["q_pc"],
                        "vu_nf": (next(iter(vus)) if len(vus) == 1 else (n["t_nf"] / n["q_nf"] if n["q_nf"] else 0)), "vu_pc": n["vu_pc"],
                        "tot_nf": n["t_nf"], "tot_pc": n["t_pc"], "dif": n["dif"], "situacao": n["sit"],
-                       "linhas_pc": len(g["pc"])})
+                       "linhas_pc": len(g["pc"]), "sku_pedido": g.get("sku_conflito")})
     for pi in sobras:
         q_pc, vu_pc = float(pi.get("qtd") or 0), float(pi.get("valor") or 0)
         t_pc = round(q_pc * vu_pc, 2)
@@ -896,6 +902,9 @@ def _divergencias(d: dict, conferencia: bool = True) -> list:
         grupos, sobras = _grupos(d["itens"], pc)
         for g in grupos:
             nomes = "Item " + "+".join(str(i["n_item"]) for i in g["nf"]) + f" ({g['nf'][0]['descricao'][:40]})"
+            if g.get("sku_conflito"):
+                m.append(f"{nomes}: está com o SKU {g['nf'][0].get('sku')}, mas no pedido {pc['numero']} esse produto é o SKU "
+                         f"{g['sku_conflito']} — toque no item e troque o SKU (senão a entrada vai para o produto errado)")
             if not g["pc"]:
                 for i in g["nf"]:
                     m.append(f"Item {i['n_item']} ({i['descricao'][:40]}): NÃO está no pedido de compra {pc['numero']}")
