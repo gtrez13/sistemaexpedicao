@@ -226,7 +226,7 @@ def ligar_worker():
 AUTO = (os.environ.get("INV_INVESTIGA_AUTO", "1") or "1").strip() not in ("0", "false", "False")
 AUTO_MAX = float(os.environ.get("INV_INVESTIGA_AUTO_MAX", "50") or 50)      # não resolve sozinho diferença maior que isso
 CAUSAS_CONCRETAS = {"VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO", "BAIXA_DUPLICADA",
-                    "REMESSA_FULL_SEM_NF", "ENTRADA_DUPLICADA"}
+                    "REMESSA_FULL_SEM_NF", "ENTRADA_DUPLICADA", "RECEBIMENTO_A_MENOS", "PEDIDO_CANCELADO_COM_BAIXA"}
 
 
 def _auto_resolver(l, laudo):
@@ -243,7 +243,8 @@ def _auto_resolver(l, laudo):
         return None
     # Biel 04/12: causa que se corrige NA ORIGEM (NF de devolução, entrada do recebimento, 'Achei', saída do pedido) o robô
     # não ajusta sozinho — se alguém corrigir pela origem depois, o Bling contaria duas vezes. Fica pro admin.
-    if any(a["tipo"] in ("DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO", "VENDA_SEM_BAIXA", "REMESSA_FULL_SEM_NF") for a in causas):
+    # nota que chegou a menos também não: o resto pode chegar depois sem nota nova (o Bling ficaria curto)
+    if any(a["tipo"] in ORIGEM or a["tipo"] == "RECEBIMENTO_A_MENOS" for a in causas):
         return None
     if (os.environ.get("INV_BLING_ESCREVER", "1") or "1").lower() in ("0", "false", "nao", "não", "off"):
         return None
@@ -428,7 +429,7 @@ def _lancamentos_bling(pid, deposito, desde, bruto=False):
                         item = {"id": str(x.get("id")), "em": dt.isoformat() if dt else x.get("data"), "es": x.get("es"),
                                 "entrada": _num(x.get("entrada")), "saida": _num(x.get("saida")), "balanco": _num(x.get("balanco")),
                                 "qtd": _num(x.get("quantidade")), "saldo_anterior": _num(x.get("saldoAnterior")),
-                                "deposito": str(x.get("idDeposito") or dep), "obs": (x.get("obs") or "")[:200],
+                                "deposito": str(x.get("idDeposito") or dep), "obs": (x.get("obs") or x.get("obsOriginal") or "")[:200],
                                 "origem": _origem(x), "usuario": _usuario(x)}
                         if bruto:
                             item["_bruto"] = x
@@ -740,11 +741,13 @@ def _wms_entradas(c, sku, desde_ts):
 
 
 # ─────────────────────────── a investigação ───────────────────────────
-ORIGEM = {"VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO", "REMESSA_FULL_SEM_NF"}   # corrige pela origem
-DOBRO = {"BAIXA_DUPLICADA", "ENTRADA_DUPLICADA"}                                                                   # Bling lançou a mais
+ORIGEM = {"VENDA_SEM_BAIXA", "DEVOLUCAO_SEM_NF", "RECEBIMENTO_SEM_ENTRADA", "NAO_ACHADO", "REMESSA_FULL_SEM_NF",
+          "PEDIDO_CANCELADO_COM_BAIXA"}                                                                       # corrige pela origem
+DOBRO = {"BAIXA_DUPLICADA", "ENTRADA_DUPLICADA", "RECEBIMENTO_A_MENOS"}                                       # Bling lançou a mais
 CURTO = {"VENDA_SEM_BAIXA": "venda sem baixa", "DEVOLUCAO_SEM_NF": "devolução sem NF", "RECEBIMENTO_SEM_ENTRADA": "entrada da NF não lançada",
          "NAO_ACHADO": "'não achado' que zerou o Bling", "REMESSA_FULL_SEM_NF": "remessa Full sem NF", "BAIXA_DUPLICADA": "pedido baixou em dobro",
-         "ENTRADA_DUPLICADA": "nota entrou em dobro"}
+         "ENTRADA_DUPLICADA": "nota entrou em dobro", "RECEBIMENTO_A_MENOS": "nota entrou inteira e chegou menos",
+         "PEDIDO_CANCELADO_COM_BAIXA": "pedido cancelado que baixou o Bling"}
 
 
 def _sessao(fn, *a, padrao=None):
@@ -772,6 +775,30 @@ def _ultima_recontagem(c, sku):
     return dict(r) if r else None
 
 
+def _wms_status_por_pv(c, pvs):
+    """{nº do pedido no Bling: status no WMS} para os pedidos que o WMS conhece (qualquer produto)."""
+    out = {}
+    pvs = [str(x) for x in pvs if str(x).strip()]
+    for i in range(0, len(pvs), 200):
+        lote = pvs[i:i + 200]
+        for r in c.execute(f"SELECT CAST(bling_numero AS TEXT) AS pv, status FROM pedidos WHERE CAST(bling_numero AS TEXT) IN ({','.join('?' * len(lote))})",
+                           tuple(lote)).fetchall():
+            out[str(r["pv"])] = r["status"]
+    return out
+
+
+def _wms_pedidos_inicio(c):
+    r = c.execute("SELECT MIN(criado_em) AS t FROM pedidos WHERE bling_numero IS NOT NULL").fetchone()
+    return _ts(r["t"]) if r else None
+
+
+def _receb_numeros(c):
+    """(números das NFs que passaram pelo Recebimento, desde quando o Recebimento é usado)."""
+    nums = {str(r["numero"] or "").lstrip("0") for r in c.execute("SELECT numero FROM receb_notas").fetchall()}
+    r = c.execute("SELECT MIN(criado_em) AS t FROM receb_notas").fetchone()
+    return nums, (_ts(r["t"]) if r else None)
+
+
 def _qtd_na_nf_entrada(c, numero, sku):
     """Unidades do SKU na NF de entrada nº <numero>, pelo Recebimento do WMS. None = o WMS não conhece essa nota."""
     r = c.execute("""SELECT SUM(i.qtd_nf) AS q FROM receb_itens i JOIN receb_notas n ON n.id = i.nota_id
@@ -795,7 +822,9 @@ def _eh_balanco(x):
 
 
 def _eh_pedido(x):
-    return str((x.get("origem") or {}).get("tipo") or "").lower().startswith("pedido")
+    """Pedido de VENDA (o Bling manda tipo 'Pedido de venda'); pedido de COMPRA é entrada de fornecedor, não venda."""
+    t = str((x.get("origem") or {}).get("tipo") or "").lower()
+    return t.startswith("pedido") and "compra" not in t
 
 
 def _linha_lanc(t, x, tirar=None):
@@ -803,7 +832,7 @@ def _linha_lanc(t, x, tirar=None):
     obs = re.sub(tirar, "", x.get("obs") or "", flags=re.I) if tirar else (x.get("obs") or "")
     obs = obs.strip(" ()")
     q = f"+{float(x['entrada']):g}" if (x.get("entrada") or 0) > 0 else f"-{float(x.get('saida') or 0):g}"
-    return f"{_dia(t)}{(' ' + x['usuario']) if x.get('usuario') else ''} {q}" + (f" ({obs[:50]})" if obs else "")
+    return f"{_dia(t)}{(' ' + x['usuario']) if x.get('usuario') else ''} {q}" + (f" ({obs[:80].strip()})" if obs else "")
 
 
 def _eh_manual(x):
@@ -926,16 +955,30 @@ def investigar(sku, divergencia_id=None, leve=False):
         fontes["lancamentos"] = lanc[:300]
         bal = [x for x in lanc if _eh_balanco(x)]
         if bal:
-            # balanço PÕE o saldo num número: o efeito é (novo - anterior). Pista, não explicação.
+            # balanço PÕE o saldo num número: o efeito é (novo - o que tinha antes). 07/12 (guincho): nessa lista o Bling manda
+            # saldoAnterior=0 sempre -> o "antes" vem do saldo refeito lançamento por lançamento desde o balanço anterior.
+            antes_de, run = {}, None
+            for x in sorted(lanc, key=lambda y: str(y.get("em") or "")):
+                if _eh_balanco(x):
+                    sa = float(x.get("saldo_anterior") or 0)
+                    antes_de[x["id"]] = run if run is not None else (sa if sa else None)
+                    run = float(x.get("balanco") or x.get("qtd") or 0)
+                elif run is not None:
+                    run += float(x.get("entrada") or 0) - float(x.get("saida") or 0)
+
             def _efeito(x):
-                novo = x.get("balanco") or x.get("qtd") or 0
-                return float(novo) - float(x.get("saldo_anterior") or 0)
-            tot = sum(_efeito(x) for x in bal)
+                a = antes_de.get(x["id"])
+                return None if a is None else float(x.get("balanco") or x.get("qtd") or 0) - a
+            efs = [_efeito(x) for x in bal]
+            tot = sum(e for e in efs if e is not None)
             achados.append({"tipo": "BALANCO", "qtd": tot, "grave": False,
-                            "texto": f"{len(bal)} balanço(s) manual(is) no período (efeito somado {tot:+g}): " + "; ".join(
-                                " ".join(z for z in ((x.get('em') or '')[:10], x.get('usuario') or '') if z) + f" saldo {float(x.get('saldo_anterior') or 0):g} -> "
-                                f"{float(x.get('balanco') or x.get('qtd') or 0):g} ({_efeito(x):+g})"
-                                for x in bal[:8]) + (" …" if len(bal) > 8 else "") + ". Se algum desses foi feito com o número errado, é daí a diferença."})
+                            "texto": f"{len(bal)} balanço(s) manual(is) no período" + (f" (efeito conhecido {tot:+g})" if any(e is not None for e in efs) else "") + ": "
+                                     + "; ".join(f"{(x.get('em') or '')[:10]} saldo "
+                                                 + (f"{antes_de[x['id']]:g}" if antes_de.get(x["id"]) is not None else "?")
+                                                 + f" -> {float(x.get('balanco') or x.get('qtd') or 0):g}"
+                                                 + (f" ({e:+g})" if e is not None else "")
+                                                 for x, e in list(zip(bal, efs))[:8]) + (" …" if len(bal) > 8 else "")
+                                     + ". Se algum desses foi feito com o número errado, é daí a diferença."})
         # Bling NEGATIVO: refaz o saldo desde o último balanço (Seladora 04/12)
         try:
             asc = sorted([x for x in lanc if x.get("em")], key=lambda x: str(x["em"]))
@@ -1153,6 +1196,63 @@ def investigar(sku, divergencia_id=None, leve=False):
                                      + "; ".join(_linha_lanc(t, x) for t, x in man[:8])
                                      + ". Pergunte a quem lançou: saída na mão que não aconteceu (ou entrada sem mercadoria) dá exatamente esse tipo de diferença."})
 
+        # 13) pedido cancelado no WMS que baixou o Bling e não estornou (o produto nunca saiu) / pedido que baixou e o WMS não conhece
+        vendas_bling = {}
+        for t, x in lanc_jan:
+            if _eh_pedido(x):
+                num = str((x.get("origem") or {}).get("numero") or "")
+                d = vendas_bling.setdefault(num, {"liq": 0.0, "t": t})
+                d["liq"] += float(x.get("saida") or 0) - float(x.get("entrada") or 0)
+        vendas_bling = {k: v for k, v in vendas_bling.items() if k and v["liq"] > 0}
+        st_wms = _sessao(_wms_status_por_pv, list(vendas_bling), padrao={}) if vendas_bling else {}
+        canc = [(k, v) for k, v in vendas_bling.items() if "CANCEL" in str(st_wms.get(k) or "").upper()]
+        if canc:
+            q = sum(v["liq"] for _, v in canc)
+            achados.append({"tipo": "PEDIDO_CANCELADO_COM_BAIXA", "qtd": q, "grave": True,
+                            "texto": f"{len(canc)} pedido(s) CANCELADO(s) no WMS que baixaram o estoque no Bling e não estornaram ({q:g} un.): "
+                                     + ", ".join(f"PV {k} ({_dia(v['t'])}, {v['liq']:g})" for k, v in canc[:8])
+                                     + ". O produto nunca saiu: estornar a saída desses pedidos no Bling (ou cancelar o pedido lá)."})
+        ini_wms = _sessao(_wms_pedidos_inicio)
+        nao_conhece = [(k, v) for k, v in vendas_bling.items() if k not in st_wms and ini_wms and v["t"] >= ini_wms + 86400]
+        if nao_conhece and dif is not None and dif > 0:
+            q = sum(v["liq"] for _, v in nao_conhece)
+            achados.append({"tipo": "BAIXA_SEM_EXPEDICAO", "qtd": q, "grave": False,
+                            "texto": f"{len(nao_conhece)} pedido(s) baixaram o estoque no Bling ({q:g} un.) e não existem no WMS: "
+                                     + ", ".join(f"PV {k} ({_dia(v['t'])}, {v['liq']:g})" for k, v in sorted(nao_conhece, key=lambda kv: -kv[1]["t"])[:8])
+                                     + ". Se não saíram pelo galpão (venda direta, pedido de teste, cancelado no canal), o produto pode estar na prateleira."})
+
+        # 14) nota que entrou INTEIRA no Bling mas chegou menos na conferência do Recebimento; entrada de nota que não passou pela conferência
+        ent_doc = {}
+        for t, x in lanc_jan:
+            if (x.get("entrada") or 0) > 0 and not _eh_pedido(x) and not _eh_manual(x):
+                num = str((x.get("origem") or {}).get("numero") or "").lstrip("0")
+                d = ent_doc.setdefault(num, {"q": 0.0, "t": t, "tipo": (x.get("origem") or {}).get("tipo") or "nota"})
+                d["q"] += float(x["entrada"])
+        a_menos = []
+        for r in ent["recebimento"]:
+            nf = str(r.get("nf") or "").lstrip("0")
+            e_ = ent_doc.get(nf)
+            if e_ and r["entrada_feita"] and r["conferida"] + 0.5 < e_["q"] and na_jan(r.get("ts")):
+                a_menos.append((r, e_["q"] - r["conferida"], e_["q"]))
+        if a_menos:
+            q = sum(z for _, z, _ in a_menos)
+            achados.append({"tipo": "RECEBIMENTO_A_MENOS", "qtd": -q, "grave": True,
+                            "texto": f"{len(a_menos)} nota(s) entraram no Bling com mais do que o galpão conferiu ({q:g} un. a mais): "
+                                     + "; ".join(f"NF {r['nf']} {r['fornecedor']}: entrou {eq:g}, conferido {r['conferida']:g}" for r, _, eq in a_menos[:6])
+                                     + ". O Bling conta o que não chegou: acertar a entrada (e cobrar o fornecedor)."})
+        if dif is not None and dif < 0:
+            rec = _sessao(_receb_numeros, padrao=(set(), None))
+            nums_rec, ini_rec = rec
+            nums_rec |= {str(d.get("nf") or "").lstrip("0") for d in ent["devolucoes"] if d.get("nf")}
+            # pedido de COMPRA leva o nº do pedido, não o da NF: não dá pra cruzar com o Recebimento (fica de fora pra não acusar à toa)
+            sem_conf = [(k, v) for k, v in ent_doc.items() if k and k not in nums_rec and ini_rec and v["t"] >= ini_rec and "compra" not in str(v["tipo"]).lower()]
+            if sem_conf:
+                q = sum(v["q"] for _, v in sem_conf)
+                achados.append({"tipo": "ENTRADA_SEM_CONFERENCIA", "qtd": -q, "grave": False,
+                                "texto": f"{len(sem_conf)} entrada(s) de nota no Bling ({q:g} un.) que não passaram pela conferência do Recebimento: "
+                                         + ", ".join(f"{v['tipo']} {k} ({_dia(v['t'])}, +{v['q']:g})" for k, v in sem_conf[:8])
+                                         + ". Ninguém contou o que chegou: se veio menos, a falta é daí."})
+
         if sem:
             q = sum(p["qtd"] for p in sem)
             achados.append({"tipo": "VENDA_SEM_BAIXA", "qtd": -q, "grave": True,
@@ -1230,7 +1330,7 @@ def investigar(sku, divergencia_id=None, leve=False):
                                          f"(desde {fontes['janela']['de'][:10]}): pode ser saída sem bip (retirada manual, amostra, quebra) ou contagem errada."})
     # Principal = a causa da diferença do galpão; pistas e o Full (separado) vão pro fim.
     LOCAL = ORIGEM | DOBRO | {"SEM_EXPLICACAO"}
-    ORDEM_FIM = {"UNIDADE_ERRADA": -7, "RECONTAGEM": -6, "CAUSAS_A_MAIS": -5, "BLING_NEGATIVO": -4, "TRANSFERENCIA": -3, "LANCAMENTO_MANUAL": -2, "BALANCO": -1,
+    ORDEM_FIM = {"UNIDADE_ERRADA": -7, "RECONTAGEM": -6, "CAUSAS_A_MAIS": -5, "BLING_NEGATIVO": -4, "BAIXA_SEM_EXPEDICAO": -4, "ENTRADA_SEM_CONFERENCIA": -4, "TRANSFERENCIA": -3, "LANCAMENTO_MANUAL": -2, "BALANCO": -1,
                  "BAIXA_DUPLICADA_SUSPEITA": 0, "ENTRADA_DUPLICADA_SUSPEITA": 0, "LOTES_X_SALDO": 1, "KIT": 2, "FULL_ML": 3, "FULL_NEGATIVO": 4}
     achados.sort(key=lambda a: (0, -abs(float(a.get("qtd") or 0))) if a["tipo"] in ORIGEM | DOBRO
                  else (1, 0) if a["tipo"] == "SEM_EXPLICACAO" else (2, ORDEM_FIM.get(a["tipo"], 0)))
@@ -1277,6 +1377,17 @@ def _veredito(dif, explicado, achados, recont):
         return v("CORRIGIR_NA_ORIGEM", "alta" if not extra else "média",
                  f"Explicado: {lista}{extra}. Corrija pela origem; não use 'Ajustar no Bling' nessas unidades (contaria 2x).")
     antes = f" Primeiro corrija pela origem: {lista}." if causas else ""
+    # 07/12: pista que bate certinho com o que sobrou -> o veredito aponta pra ela (efeito no galpão: o contrário do efeito no Bling)
+    bate = []
+    for a in achados:
+        q = float(a.get("qtd") or 0)
+        if a["tipo"] == "BAIXA_SEM_EXPEDICAO" and abs(q - resto) < 0.5:
+            bate.append("pedido que baixou o Bling e o WMS não conhece")
+        elif a["tipo"] in ("TRANSFERENCIA", "LANCAMENTO_MANUAL") and q and abs(-q - resto) < 0.5:
+            bate.append("transferência pra outro depósito" if a["tipo"] == "TRANSFERENCIA" else "lançamento manual")
+        elif a["tipo"] == "ENTRADA_SEM_CONFERENCIA" and resto < 0 and q <= resto + 0.5:
+            bate.append("entrada de nota que ninguém conferiu")
+    dica = f" O que sobrou ({resto:+g}) bate com: {', '.join(bate)} — confira isso primeiro." if bate else ""
     fim = " Depois, 'Ajustar no Bling'." if causas else " 'Ajustar no Bling'."
     a_ = float((recont or {}).get("antes") or 0)
     d_ = float((recont or {}).get("depois") or 0) if recont else None
@@ -1286,14 +1397,14 @@ def _veredito(dif, explicado, achados, recont):
         return v("AJUSTAR_BLING", "alta", f"A sobra de {resto:+g} bate com o Bling que ficou negativo (entrada que nunca foi lançada): a contagem está certa.{antes}{fim}")
     if confirmou:
         man = " Veja também os lançamentos manuais/transferências listados." if ("LANCAMENTO_MANUAL" in t or "TRANSFERENCIA" in t) else ""
-        return v("AJUSTAR_BLING", "média", f"Recontado e deu o mesmo ({d_:g}); nenhum registro explica {resto:+g}: a diferença é real.{antes}{fim}{man}")
+        return v("AJUSTAR_BLING", "média", f"Recontado e deu o mesmo ({d_:g}); nenhum registro explica {resto:+g}: a diferença é real.{antes}{fim}{man}{dica}")
     if recont is not None and a_ > 0:
         return v("RECONTAR", "baixa", f"As duas contagens não bateram entre si ({a_:g} e {d_:g}): conte de novo com calma antes de mexer no Bling.")
     if un:
         return v("RECONTAR_UNIDADE", "média", un["curto"])
     if abs(resto) <= 2:
-        return v("RECONTAR", "baixa", f"Diferença pequena ({resto:+g}) sem registro.{antes} Reconte; se der o mesmo, 'Ajustar no Bling'.")
-    return v("RECONTAR", "média", f"Nenhum registro explica {resto:+g}.{antes} Reconte antes de mexer no Bling (e procure saída sem bip ou produto em outro canto).")
+        return v("RECONTAR", "baixa", f"Diferença pequena ({resto:+g}) sem registro.{antes} Reconte; se der o mesmo, 'Ajustar no Bling'.{dica}")
+    return v("RECONTAR", "média", f"Nenhum registro explica {resto:+g}.{antes} Reconte antes de mexer no Bling (e procure saída sem bip ou produto em outro canto).{dica}")
 
 
 def _sugestao(achados, real_full, full_neg):
@@ -1322,6 +1433,11 @@ def _sugestao(achados, real_full, full_neg):
         s.append("Pedido baixou o estoque em dobro: estornar a saída repetida no Bling (ou usar 'Ajustar no Bling' só para essas unidades).")
     if "ENTRADA_DUPLICADA" in tipos:
         s.append("Nota entrou em dobro: estornar a entrada repetida no Bling (ou 'Ajustar no Bling' só para essas unidades).")
+    if "PEDIDO_CANCELADO_COM_BAIXA" in tipos:
+        s.append("Pedido cancelado que baixou o Bling: estornar a saída desses pedidos no Bling.")
+        corrige_na_origem = True
+    if "RECEBIMENTO_A_MENOS" in tipos:
+        s.append("Nota entrou inteira e chegou menos: acertar a entrada no Bling e cobrar o fornecedor.")
     if "TRANSFERENCIA" in tipos:
         s.append("Transferências pra outro depósito: se o produto está na prateleira, transferir de volta pro Local.")
     if "LANCAMENTO_MANUAL" in tipos:
@@ -1601,7 +1717,7 @@ if __name__ == "__main__":                                 # python investigar_r
                 g = "explicado"
             dif = j.get("dif")
             causas = "; ".join(f"{a['tipo']} {float(a.get('qtd') or 0):+g}" for a in ach if a.get("tipo") in CAUSAS_CONCRETAS)
-            pistas = "; ".join(f"{a['tipo']} {float(a.get('qtd') or 0):+g}" for a in ach if a.get("tipo") in ("BLING_NEGATIVO", "BALANCO", "BAIXA_DUPLICADA_SUSPEITA", "ENTRADA_DUPLICADA_SUSPEITA", "LANCAMENTO_MANUAL", "TRANSFERENCIA", "UNIDADE_ERRADA", "CAUSAS_A_MAIS"))
+            pistas = "; ".join(f"{a['tipo']} {float(a.get('qtd') or 0):+g}" for a in ach if a.get("tipo") in ("BLING_NEGATIVO", "BALANCO", "BAIXA_DUPLICADA_SUSPEITA", "ENTRADA_DUPLICADA_SUSPEITA", "LANCAMENTO_MANUAL", "TRANSFERENCIA", "UNIDADE_ERRADA", "CAUSAS_A_MAIS", "BAIXA_SEM_EXPEDICAO", "ENTRADA_SEM_CONFERENCIA"))
             ver = j.get("veredito") or {}
             linha = {"grupo": g, "acao": ver.get("rotulo") or "", "confianca": ver.get("nivel") or "",
                      "divergencia": r["id"], "sku": r["sku"], "produto": (r["nome"] or "")[:80], "contado": r["contado"],
