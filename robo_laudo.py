@@ -38,7 +38,7 @@ NEG = 1
 ACAO_COR = {"CORRIGIDO": VERDE, "BATEU": VERDE, "AJUSTAR_BLING": VERDE, "CORRIGIR_NA_ORIGEM": AZUL,
             "RECONTAR": LARANJA, "RECONTAR_UNIDADE": LARANJA, "VER": CINZA}
 ROTULO = {
-    "DEVOLUCAO_ML_SEM_REGISTRO": "Devolução do ML fora do WMS", "DEVOLUCAO_SEM_NF": "Devolução sem NF no Bling",
+    "DEVOLUCAO_ML_SEM_REGISTRO": "Devolução do ML fora do WMS", "DEVOLUCAO_NAO_CONFERIDA": "Devolução não conferida no galpão", "DEVOLUCAO_SEM_NF": "Devolução sem NF no Bling",
     "VENDA_SEM_BAIXA": "Venda sem baixa", "REMESSA_FULL_SEM_NF": "Remessa Full sem NF", "RECEBIMENTO_SEM_ENTRADA": "Recebimento sem entrada",
     "NAO_ACHADO": "Não achado (Bling zerado)", "PEDIDO_CANCELADO_COM_BAIXA": "Pedido cancelado que baixou o Bling",
     "BAIXA_DUPLICADA": "Pedido baixou em dobro", "ENTRADA_DUPLICADA": "Nota entrou em dobro", "RECEBIMENTO_A_MENOS": "Nota entrou inteira e chegou menos",

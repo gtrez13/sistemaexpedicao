@@ -705,13 +705,14 @@ def _wms_entradas(c, sku, desde_ts):
     e depois achado; e o contrário: 'não achado' confirmado (Bling já foi zerado)."""
     out = {"devolucoes": [], "recebimento": [], "nao_achado": []}
     try:
-        rows = c.execute("""SELECT id, numero_venda, loja, qtd, status, data_recebimento, nf_dev_numero, nf_dev_situacao, volta_estoque, destino, criado_em, ml_claim_id
+        rows = c.execute("""SELECT id, numero_venda, loja, qtd, status, data_recebimento, nf_dev_numero, nf_dev_situacao, volta_estoque, destino, criado_em, ml_claim_id, bipado, ml_envio
                               FROM devolucoes WHERE UPPER(sku_key)=? AND criado_em >= ? ORDER BY criado_em DESC LIMIT 100""", (_key(sku), desde_ts)).fetchall()
         for r in rows:
             r = dict(r)
             sem_nf = not (r.get("nf_dev_numero") or "") or str(r.get("nf_dev_situacao") or "").lower() in ("", "pendente", "rejeitada", "erro")
             out["devolucoes"].append({"id": r["id"], "venda": r["numero_venda"], "loja": r["loja"], "qtd": float(r["qtd"] or 0), "status": r["status"],
                                       "ts": _ts(r.get("data_recebimento")) or _ts(r.get("criado_em")), "claim": r.get("ml_claim_id"),
+                                      "bipado": bool(r.get("bipado")), "ml_envio": r.get("ml_envio"),
                                       "recebida_em": r["data_recebimento"], "nf": r.get("nf_dev_numero"), "nf_situacao": r.get("nf_dev_situacao"),
                                       "sem_nf": sem_nf, "volta_estoque": r.get("volta_estoque"), "destino": r.get("destino")})
     except Exception as e:
@@ -822,7 +823,7 @@ def _devolucoes_ml(ml, sku, pedidos, ent):
                 break
             n += 1
             ret = _ml_retorno(ml, c["id"])
-            if not ret or not ret["tem"] or ret["destino"] == "warehouse" or ret["status"] in _dv().EM_TRANSITO:
+            if not ret or not ret["tem"] or ret["destino"] == "warehouse" or ret["status"] != "delivered":
                 continue
             p = por_pedido[c["order"]]
             out.append({"claim": c["id"], "venda": c["order"], "qtd": float(p.get("qtd") or 0), "em": c["em"], "status_envio": ret["status"]})
@@ -1458,7 +1459,39 @@ def investigar(sku, divergencia_id=None, leve=False):
         dentro = [d for d in lst if na_jan(d.get("ts"))]
         fora[chave] += len(lst) - len(dentro)
         return dentro
-    dev_sem_nf = _jan([d for d in ent["devolucoes"] if d["sem_nf"] and _na_prateleira(d)], "devolucoes")
+    # Biel 07/12 (guincho, venda 2000019161894380): devolução registrada que NUNCA chegou ("Devolução não entregue" no ML) não
+    # está na prateleira. Só conta como causa a devolução que o galpão CONFERIU (bipou na prancheta). A não conferida vira
+    # pista, com o status do envio de volta no ML (entregue / não entregue / a caminho).
+    cand = _jan([d for d in ent["devolucoes"] if d["sem_nf"] and _na_prateleira(d)], "devolucoes")
+    dev_sem_nf = [d for d in cand if d.get("bipado")]
+    nao_conf = [d for d in cand if not d.get("bipado")]
+    if nao_conf and not leve:
+        ml_ = _ml()
+        for d in nao_conf:
+            st = None
+            if ml_ and d.get("claim"):
+                try:
+                    rt = _ml_retorno(ml_, str(d["claim"]))
+                    st = (rt or {}).get("status")
+                except _CotaML:
+                    pass
+            d["envio_ml"] = st or d.get("ml_envio")
+    if nao_conf:
+        nunca = [d for d in nao_conf if str(d.get("envio_ml") or "") in ("not_delivered", "cancelled", "failed", "returned_to_sender", "lost", "stolen")]
+        chegou = [d for d in nao_conf if str(d.get("envio_ml") or "") == "delivered"]
+        caminho = [d for d in nao_conf if d not in nunca and d not in chegou]
+        partes = []
+        if chegou:
+            partes.append("o ML diz que CHEGOU, mas ninguém conferiu na prancheta: " + ", ".join(f"venda {d['venda']} ({d['qtd']:g})" for d in chegou[:6])
+                          + " — procurar a caixa, conferir e aí o robô gera a NF")
+        if nunca:
+            partes.append("o ML diz que NÃO FOI ENTREGUE (não está no galpão, não conta): " + ", ".join(f"venda {d['venda']} ({d['qtd']:g}, {d['envio_ml']})" for d in nunca[:6])
+                          + " — fechar essa devolução no WMS e resolver com o ML")
+        if caminho:
+            partes.append("sem confirmação de chegada (envio " + ", ".join(f"venda {d['venda']}: {d.get('envio_ml') or '?'}" for d in caminho[:6]) + ")")
+        achados.append({"tipo": "DEVOLUCAO_NAO_CONFERIDA", "qtd": sum(d["qtd"] for d in chegou), "grave": bool(chegou),
+                        "texto": f"{len(nao_conf)} devolução(ões) registrada(s) no WMS e nunca conferida(s) no galpão: " + "; ".join(partes) + "."})
+        fontes["devolucoes_nao_conferidas"] = nao_conf
     dev_full = [d for d in ent["devolucoes"] if str(d.get("status") or "") == "armazem_ml"]
     if dev_full:
         fontes["devolucoes_no_full"] = dev_full
@@ -1544,7 +1577,7 @@ def investigar(sku, divergencia_id=None, leve=False):
                                          f"(desde {fontes['janela']['de'][:10]}): pode ser saída sem bip (retirada manual, amostra, quebra) ou contagem errada."})
     # Principal = a causa da diferença do galpão; pistas e o Full (separado) vão pro fim.
     LOCAL = ORIGEM | DOBRO | {"SEM_EXPLICACAO"}
-    ORDEM_FIM = {"UNIDADE_ERRADA": -7, "RECONTAGEM": -6, "CAUSAS_A_MAIS": -5, "BLING_NEGATIVO": -4, "BAIXA_SEM_EXPEDICAO": -4, "ENTRADA_SEM_CONFERENCIA": -4, "TRANSFERENCIA": -3, "LANCAMENTO_MANUAL": -2, "BALANCO": -1,
+    ORDEM_FIM = {"DEVOLUCAO_NAO_CONFERIDA": -8, "UNIDADE_ERRADA": -7, "RECONTAGEM": -6, "CAUSAS_A_MAIS": -5, "BLING_NEGATIVO": -4, "BAIXA_SEM_EXPEDICAO": -4, "ENTRADA_SEM_CONFERENCIA": -4, "TRANSFERENCIA": -3, "LANCAMENTO_MANUAL": -2, "BALANCO": -1,
                  "BAIXA_DUPLICADA_SUSPEITA": 0, "ENTRADA_DUPLICADA_SUSPEITA": 0, "LOTES_X_SALDO": 1, "KIT": 2, "FULL_ML": 3, "FULL_NEGATIVO": 4}
     achados.sort(key=lambda a: (0, 0 if a["tipo"].startswith("DEVOLUCAO") else 1, -abs(float(a.get("qtd") or 0))) if a["tipo"] in ORIGEM | DOBRO
                  else (1, 0) if a["tipo"] == "SEM_EXPLICACAO" else (2, ORDEM_FIM.get(a["tipo"], 0)))
