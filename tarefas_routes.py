@@ -1721,6 +1721,8 @@ def registrar(bp):
             with db_session() as c:
                 c.execute("UPDATE inv_divergencia SET status=?, valor=?, decidido_por=?, decidido_em=?, bling_msg=? WHERE id=?",
                           ("substituida" if ok else "aberta", fica, eu, agora, msg if ok else msg + " Não ficou no valor pedido: confira no Bling.", did))
+                if ok:   # 07/12: o saldo guardado nas contagens passa a ser o novo (senão a conferência reabre com o Bling velho)
+                    c.execute("UPDATE inv_scan SET bling=? WHERE dia>=? AND LTRIM(sku_key,'0')=? AND bling IS NOT NULL", (depois, _ini(c), _kz(v["sku_key"])))
             if not ok:
                 return jsonify({"error": msg + " Não ficou no valor pedido: confira no Bling."}), 502
             return jsonify({"ok": True, "status": "substituida", "msg": msg, **info})
@@ -1756,6 +1758,8 @@ def registrar(bp):
             with db_session() as c:
                 c.execute("UPDATE inv_divergencia SET status=?, valor=?, decidido_por=?, decidido_em=?, bling_msg=? WHERE id=?",
                           ("substituida" if ok else "aberta", valor, eu, agora, msg if ok else msg + " Não ficou no valor pedido: confira no Bling.", did))
+                if ok:
+                    c.execute("UPDATE inv_scan SET bling=? WHERE dia>=? AND LTRIM(sku_key,'0')=? AND bling IS NOT NULL", (depois, _ini(c), _kz(v["sku_key"])))
             if not ok:
                 return jsonify({"error": msg + " Não ficou no valor pedido: confira no Bling."}), 502
             return jsonify({"ok": True, "status": "substituida", "msg": msg})
@@ -2289,6 +2293,17 @@ def registrar(bp):
         bate = erro is None and saldo is not None and (abs(total - float(saldo)) < 1e-6 or (sep > 0 and abs(total + sep - float(saldo)) < 1e-6))
         aberta = c.execute("SELECT id, contado FROM inv_divergencia WHERE LTRIM(sku_key,'0')=? AND status='aberta' ORDER BY id DESC LIMIT 1", (kz,)).fetchone()
         did = None
+        if not bate and not aberta:
+            # 07/12: divergência já DECIDIDA (ajustada no Bling / mantida) depois da última contagem: o saldo guardado na
+            # contagem ficou velho e a conferência reabria a mesma divergência com o Bling antigo (e o balanço ia duas vezes).
+            ult = c.execute("SELECT MAX(em) AS em FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?", (_ini(c), kz)).fetchone()
+            dec = c.execute("SELECT id, status, valor FROM inv_divergencia WHERE LTRIM(sku_key,'0')=? AND status IN ('substituida','mantida','resolvida') "
+                            "AND decidido_em IS NOT NULL AND decidido_em >= ? ORDER BY decidido_em DESC LIMIT 1", (kz, int((ult["em"] if ult and ult["em"] else 0) or 0))).fetchone()
+            if dec:
+                if dec["status"] == "substituida" and dec["valor"] is not None:
+                    c.execute("UPDATE inv_scan SET bling=? WHERE dia>=? AND LTRIM(sku_key,'0')=? AND bling IS NOT NULL", (float(dec["valor"]), _ini(c), kz))
+                c.execute("UPDATE inv_scan SET bate=1 WHERE dia>=? AND LTRIM(sku_key,'0')=? AND COALESCE(bate,-1)<>1", (_ini(c), kz))
+                return total, n, True, None
         if not bate:
             if aberta:
                 did = int(aberta["id"])

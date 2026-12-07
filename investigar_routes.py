@@ -1993,6 +1993,9 @@ def _candidatos_balanco(c, confiar=False):
             it["motivo"] = "contaram de novo depois do laudo: rode o laudo de novo"
         elif str(r.get("bling_msg") or "").startswith("ROBO: balanço em andamento"):
             it["motivo"] = "balanço do robô ficou pela metade: confira o Bling e decida na tela"
+        elif c.execute("SELECT 1 FROM inv_divergencia WHERE LTRIM(LOWER(sku_key),'0')=? AND status='substituida' AND decidido_em >= ? AND id <> ? LIMIT 1",
+                       (str(r["sku_key"] or r["sku"]).strip().lower().lstrip("0"), int(ult or 0), r["id"])).fetchone():
+            it["motivo"] = "já teve balanço depois da última contagem (divergência reaberta à toa): fechar, não balancear de novo"
         it["veredito"] = (ver.get("texto") or "")[:160]
         it["veredito_acao"] = ver.get("acao")
         it["erro"] = it["contado"] - float(r["bling"] or 0) if r["bling"] is not None else None
@@ -2076,6 +2079,9 @@ def _balancar(it, fazer):
         with db_session() as c:
             c.execute("UPDATE inv_divergencia SET status=?, valor=?, decidido_por='ROBO', decidido_em=?, bling_msg=? WHERE id=?",
                       ("substituida" if res["ok"] else "aberta", fica, agora, res["msg"][:400], it["did"]))
+            if res["ok"]:   # 07/12: saldo guardado nas contagens = novo Bling (a conferência do WMS reabria a divergência com o velho)
+                c.execute("UPDATE inv_scan SET bling=? WHERE COALESCE(descartado,0)=0 AND LTRIM(LOWER(sku_key),'0')=? AND bling IS NOT NULL",
+                          (depois, str(it["sku"]).strip().lower().lstrip("0")))
     except Exception as e:
         res["msg"] += f" — ATENÇÃO: Bling já mudou mas não marquei a divergência #{it['did']} ({type(e).__name__}); marque na tela, NÃO rode de novo pra ela"
     return res
