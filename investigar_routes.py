@@ -2054,9 +2054,14 @@ def _balancar(it, fazer):
     except Exception as e:
         res["msg"] = f"não consegui travar a divergência no banco ({type(e).__name__}): não escrevi no Bling"
         return res
-    corpo = {"produto": {"id": pid}, "deposito": {"id": int(dep)}, "operacao": "B", "quantidade": fica,
-             "observacoes": (f"WMS inventário (robô): contado {it['contado']:g} vs Bling {float(it['bling']):g} na contagem (erro {erro:+g}); "
-                             f"Bling agora {antes:g} -> {fica:g}; laudo #{it['laudo_id']} sem registro que explique.")[:250]}
+    # Biel 07/12: "com o balanço na descrição explicando" — a observação do Bling conta o que o robô olhou e achou
+    achou = _explica(it.get("achados") or [])
+    pistas = "; ".join(EXPLICA.get(t, t) + (f" ({q:+g})" if q else "") for t, q, _ in (it.get("achados") or [])
+                       if t in ("LOTES_X_SALDO", "KIT", "BAIXA_SEM_EXPEDICAO", "BALANCO", "RECONTAGEM", "BLING_NEGATIVO"))
+    obs = (f"Inventario WMS {datetime.now(BRT).strftime('%d/%m')} (robo, laudo #{it['laudo_id']}): contado {it['contado']:g}, Bling {float(it['bling']):g} na contagem, "
+           f"erro {erro:+g}; Bling agora {antes:g} -> {fica:g}. Olhou lancamentos, pedidos, Full, NF de entrada, devolucoes WMS/ML: "
+           + (achou or "nenhum registro explica a diferenca") + (f" (pistas: {pistas})" if pistas else "") + ".")
+    corpo = {"produto": {"id": pid}, "deposito": {"id": int(dep)}, "operacao": "B", "quantidade": fica, "observacoes": obs[:250]}
     w = NA._bling_req(bs._post, "/estoques", json=corpo)
     if w.status_code not in (200, 201):
         res["msg"] = f"Bling recusou: HTTP {w.status_code} {w.text[:160]}" + (" (controle de lote: ajustar no Bling lote a lote)" if "lote" in w.text.lower() else "")
