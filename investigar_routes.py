@@ -1913,8 +1913,10 @@ def _candidatos_balanco(c):
     rows = c.execute("""SELECT d.id, d.sku, d.sku_key, d.nome, d.contado, d.separados, d.bling, d.criado_em, d.bling_msg,
                                l.id AS lid, l.status AS lst, l.laudo, l.terminou_em
                           FROM inv_divergencia d
-                          LEFT JOIN inv_laudo l ON l.id = (SELECT MAX(id) FROM inv_laudo x WHERE x.divergencia_id = d.id)
+                          LEFT JOIN inv_laudo l ON l.id = (SELECT MAX(id) FROM inv_laudo x WHERE x.divergencia_id = d.id AND x.status = 'pronto')
                          WHERE d.status = 'aberta' ORDER BY d.id""").fetchall()
+    # 07/12: o lote '--todas --completo' ainda está na fila -> o laudo MAIS NOVO da divergência é 'fila'; usa o último PRONTO
+    fila = {r["divergencia_id"] for r in c.execute("SELECT DISTINCT divergencia_id FROM inv_laudo WHERE status IN ('fila','rodando')").fetchall()}
     out = []
     for r in rows:
         r = dict(r)
@@ -1930,8 +1932,9 @@ def _candidatos_balanco(c):
         ult = c.execute("SELECT MAX(em) AS em FROM inv_scan WHERE LTRIM(LOWER(sku_key),'0')=? AND COALESCE(descartado,0)=0",
                         (str(r["sku_key"] or r["sku"]).strip().lower().lstrip("0"),)).fetchone()
         ult = float(ult["em"] or 0) if ult else 0
+        it["na_fila"] = r["id"] in fila
         if r["lst"] != "pronto" or not j:
-            it["motivo"] = "sem laudo pronto"
+            it["motivo"] = "sem laudo pronto" + (" (ainda na fila do lote)" if it["na_fila"] else "")
         elif not ver:
             it["motivo"] = "laudo antigo (sem veredito): rode de novo"
         elif ver.get("acao") != "AJUSTAR_BLING":
@@ -2009,7 +2012,9 @@ def balancar_tudo(fazer=False, so_sku=None):
         cands = [x for x in cands if _key(x["sku"]) == _key(so_sku)]
     entram = [x for x in cands if not x["motivo"]]
     ficam = [x for x in cands if x["motivo"]]
-    print(f"\n{'APLICANDO' if fazer else 'SIMULAÇÃO (nada escrito)'}: balanço automático — {len(entram)} entram, {len(ficam)} ficam de fora\n", flush=True)
+    nf = sum(1 for x in cands if x.get("na_fila"))
+    print(f"\n{'APLICANDO' if fazer else 'SIMULAÇÃO (nada escrito)'}: balanço automático — {len(entram)} entram, {len(ficam)} ficam de fora"
+          + (f" ({nf} ainda com laudo novo na fila do lote: rode de novo quando o lote acabar)" if nf else "") + "\n", flush=True)
     feitos, erros = 0, 0
     for it in entram:
         try:
