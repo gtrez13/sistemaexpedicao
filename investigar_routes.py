@@ -1905,7 +1905,8 @@ def _veredito(dif, explicado, achados, recont, bling_certo=None):
 # último número é o final e já era". Só entra quem o laudo mandou 'Ajustar no Bling' e cujos achados são apenas estes
 # (nenhuma causa concreta pra corrigir na origem, nada pra conferir antes):
 BALANCO_PERMITIDOS = {"SEM_EXPLICACAO", "BALANCO", "RECONTAGEM", "BLING_NEGATIVO", "FULL_ML", "FULL_NEGATIVO", "PENDENCIA_ANTES_BALANCO",
-                      "LOTES_X_SALDO", "KIT"}   # lotes do Bling fora do saldo e 'é componente de kit' não são movimento de estoque: não seguram
+                      "LOTES_X_SALDO", "KIT",   # lotes do Bling fora do saldo e 'é componente de kit' não são movimento de estoque: não seguram
+                      "BAIXA_SEM_EXPEDICAO"}    # Biel 07/12: "a maioria do comercial foi assim" (baixa pela NF, sem passar pelo WMS): não segura
 # Explicação curta, em português de galpão, de cada achado (pro gerente de estoque entender o motivo sem decifrar código)
 EXPLICA = {
     "BAIXA_SEM_EXPEDICAO": "o Bling baixou estoque de pedido que o WMS não expediu",
