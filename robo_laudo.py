@@ -182,13 +182,24 @@ def main():
                                   WHERE l.status='pronto' AND l.id IN (SELECT MAX(id) FROM inv_laudo WHERE status='pronto' GROUP BY sku)
                                   ORDER BY l.id DESC LIMIT 300""").fetchall()
         print()
+        antigos = 0
         print(c(f" {'veredito':<22} {'dif':>7} {'expl':>6}  produto", NEG))
         linha()
         for r in rows:
             j = json.loads(r["laudo"] or "{}")
             v = j.get("veredito") or {}
-            print(" " + c(f"{(v.get('rotulo') or '—')[:22]:<22}", ACAO_COR.get(v.get("acao"), CINZA)) +
+            if not v:
+                antigos += 1
+                if "--antigos" not in sys.argv:
+                    continue
+            print(" " + c(f"{(v.get('rotulo') or 'laudo antigo')[:22]:<22}", ACAO_COR.get(v.get("acao"), CINZA)) +
                   f" {n(j.get('dif')):>7} {n(j.get('explicado')):>6}  {str(j.get('nome') or r['nome'] or r['sku'])[:W - 42]}")
+        if antigos and "--antigos" not in sys.argv:
+            print(c(f"\n {antigos} produto(s) só com laudo antigo (lógica de antes de 07/12): somem daqui quando o lote novo passar por eles.", CINZA))
+        with db_session() as cx:
+            st = {x["status"]: int(x["n"]) for x in cx.execute("SELECT status, COUNT(*) AS n FROM inv_laudo WHERE pedido_por='LOTE' GROUP BY status").fetchall()}
+        if st.get("fila") or st.get("rodando"):
+            print(c(f" Lote em andamento: {st.get('fila', 0)} na fila, {st.get('rodando', 0)} rodando.", AMAR))
         print()
         return
     if not args:
