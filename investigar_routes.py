@@ -76,6 +76,20 @@ def _desde():
 INTERVALO = int(os.environ.get("INV_INVESTIGA_INTERVALO", "120") or 120)
 # Biel 03/12: a divergência fica na tela até o galpão procurar o produto; o robô só entra quando alguém clica "Investigar".
 AUTOFILA = (os.environ.get("INV_INVESTIGA_AUTOFILA", "0") or "0").strip() in ("1", "true", "True")
+# Biel 08/12: "o WMS está muito lento, não tankou 5 bipando" — o LOTE (laudos em massa, cada um abre um Chromium) só roda fora
+# do expediente. Pedido da tela (botão Investigar) roda a qualquer hora. INV_INVESTIGA_LOTE_HORAS="19-06" (vazio = sempre).
+LOTE_HORAS = (os.environ.get("INV_INVESTIGA_LOTE_HORAS", "19-06") or "").strip()
+
+
+def _hora_de_lote():
+    if not LOTE_HORAS:
+        return True
+    try:
+        a, b = (int(x) for x in LOTE_HORAS.split("-"))
+    except Exception:
+        return True
+    h = datetime.now(BRT).hour
+    return (a <= h or h < b) if a > b else (a <= h < b)
 _ok_tab = False
 _lk = threading.Lock()
 _rodando = {"id": None, "sku": None, "desde": 0}
@@ -185,7 +199,10 @@ def _worker():
                 _enfileirar_divergencias_abertas()
             with db_session() as c:
                 # pedido na tela (botão Investigar) passa na frente da rodada em lote
-                r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY CASE WHEN pedido_por IN ('LOTE','LOTE_COMPLETO') THEN 1 ELSE 0 END, criado_em, id LIMIT 1").fetchone()
+                if _hora_de_lote():
+                    r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' ORDER BY CASE WHEN pedido_por IN ('LOTE','LOTE_COMPLETO') THEN 1 ELSE 0 END, criado_em, id LIMIT 1").fetchone()
+                else:   # expediente: só o que alguém pediu na tela
+                    r = c.execute("SELECT * FROM inv_laudo WHERE status='fila' AND pedido_por NOT IN ('LOTE','LOTE_COMPLETO') ORDER BY criado_em, id LIMIT 1").fetchone()
                 if r:
                     c.execute("UPDATE inv_laudo SET status='rodando', comecou_em=? WHERE id=?", (_agora(), r["id"]))
                 # investigação travada há mais de 20 min (processo morreu): volta para a fila uma vez
@@ -207,7 +224,8 @@ def _rodar_em_processo(l):
         py = os.path.join(BASE_DIR, "venv", "bin", "python")
         if not os.path.exists(py):
             py = sys.executable
-        r = subprocess.run([py, "-u", os.path.abspath(__file__), "--rodar", str(l["id"])], cwd=BASE_DIR, timeout=1200,
+        # nice 15 + ionice: o laudo (Chromium + Bling + ML) nunca disputa CPU/disco com o WMS
+        r = subprocess.run(["nice", "-n", "15", "ionice", "-c", "3", py, "-u", os.path.abspath(__file__), "--rodar", str(l["id"])], cwd=BASE_DIR, timeout=1200,
                            capture_output=True, text=True)
         for linha in (r.stdout or "").splitlines()[-12:]:
             if "INVESTIGA" in linha:
