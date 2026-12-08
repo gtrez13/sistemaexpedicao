@@ -2238,6 +2238,89 @@ def pendentes(confiar=True):
         print(f"(planilha não saiu: {type(e).__name__}: {e})")
 
 
+# ─────────────────────────── não contados: zerar no Bling (Biel 08/12) ───────────────────────────
+# "esses produtos que faltam ainda, precisa zerar o estoque deles porque não encontramos. Se tinha 10 no Bling não zera,
+#  de resto taca pau": tudo que o inventário geral lista como 'falta contar' (saldo no Bling, ninguém bipou) com saldo de
+#  AGORA no Bling até INV_ZERAR_MAX (10) vira balanço 0 com justificativa; acima disso fica numa lista pra conferir.
+ZERAR_MAX = float(os.environ.get("INV_ZERAR_MAX", "10") or 10)
+
+
+def zerar_nao_contados(fazer=False, maximo=None, so_sku=None):
+    import naoachado_routes as NA
+    maximo = ZERAR_MAX if maximo is None else float(maximo)
+    with db_session() as c:
+        g = c.execute("SELECT * FROM inv_geral WHERE status IN ('contando','buscando','procurando') ORDER BY id DESC LIMIT 1").fetchone()
+        if not g:
+            print("Não tem inventário geral aberto.")
+            return 0
+        gid = int(g["id"])
+        rows = [dict(r) for r in c.execute("SELECT sku_key, sku, nome, status, bling FROM inv_geral_sku WHERE geral_id=? AND status='nao_contado' ORDER BY nome", (gid,)).fetchall()]
+        kits = {str(r["sku_key"]).strip().lower().lstrip("0") for r in c.execute("SELECT sku_key FROM inv_scan_cod WHERE kit=1").fetchall()} if rows else set()
+    if so_sku:
+        rows = [r for r in rows if _key(r["sku"]) == _key(so_sku)]
+    print(f"\n{'APLICANDO' if fazer else 'SIMULAÇÃO (nada escrito)'}: zerar não contados do inventário geral #{gid} — {len(rows)} produto(s) sem contagem, limite {maximo:g}\n", flush=True)
+    dia = datetime.now(BRT).strftime("%Y-%m-%d")
+    zerados, segurados, ja_zero, erros = [], [], [], []
+    bs = None
+    dep = None
+    for r in rows:
+        kz = str(r["sku_key"]).strip().lower().lstrip("0")
+        nome = (r["nome"] or r["sku"])[:46]
+        if kz in kits:
+            print(f"  [ kit  ] {r['sku']:<16} {nome:<46} é kit/estrutura: não se zera (os componentes é que contam)")
+            continue
+        try:
+            if bs is None:
+                bs = _bling()
+                dep = NA._deposito()
+            pid = NA._produto_id(bs, r["sku"])
+            saldo = NA._saldo_no_deposito(bs, pid, dep)
+        except Exception as e:
+            erros.append(r)
+            print(f"  [ erro ] {r['sku']:<16} {nome:<46} Bling: {type(e).__name__}: {str(e)[:80]}")
+            continue
+        if saldo <= 0:
+            ja_zero.append(r)
+            print(f"  [ zero ] {r['sku']:<16} {nome:<46} Bling já está em {saldo:g}: só registra contagem 0")
+        elif saldo > maximo:
+            segurados.append((r, saldo))
+            print(f"  [SEGURA] {r['sku']:<16} {nome:<46} Bling {saldo:g} > {maximo:g}: conferir a prateleira antes de zerar")
+            continue
+        else:
+            zerados.append((r, saldo))
+            print(f"  [{'FEITO ' if fazer else ' zera '}] {r['sku']:<16} {nome:<46} Bling {saldo:g} -> 0", flush=True)
+        if not fazer:
+            continue
+        uid = f"zerado-{dia}-{kz}"
+        try:
+            if saldo > 0:
+                obs = (f"Inventario WMS {datetime.now(BRT).strftime('%d/%m')}: produto nao encontrado no galpao (ninguem bipou no inventario geral); "
+                       f"Bling tinha {saldo:g}, zerado pelo gestor (limite {maximo:g}).")[:250]
+                w = NA._bling_req(bs._post, "/estoques", json={"produto": {"id": pid}, "deposito": {"id": int(dep)}, "operacao": "B", "quantidade": 0, "observacoes": obs})
+                if w.status_code not in (200, 201):
+                    erros.append(r)
+                    print(f"      Bling recusou: HTTP {w.status_code} {w.text[:120]}")
+                    continue
+            with db_session() as c:
+                c.execute("INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, bate, por, em, rodada, sem_etq, uid) VALUES (?,?,?,?,0,0,1,'ROBO',?,1,0,?) ON CONFLICT (uid) DO NOTHING",
+                          (dia, r["sku"], r["sku_key"], r["nome"], _agora(), uid))
+                c.execute("UPDATE inv_geral_sku SET status='ok', contado=0, bling=0, separados=0, msg=?, por='ROBO', em=? WHERE geral_id=? AND sku_key=?",
+                          (f"zerado: não encontrado (Bling tinha {saldo:g})", _agora(), gid, r["sku_key"]))
+        except Exception as e:
+            erros.append(r)
+            print(f"      ATENÇÃO: Bling zerado mas não gravei no WMS ({type(e).__name__}: {e}); conte 0 na tela")
+    print()
+    if segurados:
+        print(f"SEGURADOS (Bling acima de {maximo:g}, conferir a prateleira) — {len(segurados)}:")
+        for r, saldo in sorted(segurados, key=lambda x: -x[1]):
+            print(f"  {r['sku']:<16} {(r['nome'] or '')[:60]:<60} Bling {saldo:g}")
+        print(f"  Para zerar um deles mesmo assim: venv/bin/python investigar_routes.py --zerar-nao-contados --fazer --sku <SKU> --max 999999")
+    print(f"\n{'Zerados no Bling' if fazer else 'Entrariam'}: {len(zerados)} · já estavam em zero: {len(ja_zero)} · segurados: {len(segurados)}" + (f" · erros: {len(erros)}" if erros else ""))
+    if not fazer:
+        print("Para aplicar: venv/bin/python investigar_routes.py --zerar-nao-contados --fazer")
+    return len(zerados)
+
+
 def _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes, jan_ini=0, desde=None):
     """Tudo que o robô LEU na janela, fonte por fonte, com quantidade (zero aparece como zero) e uma linha do tempo única.
     Entra no laudo pro operador ver que ele olhou nota de entrada, Full, devolução, pedido, lançamento — não só o que virou achado."""
@@ -2727,6 +2810,12 @@ if __name__ == "__main__":                                 # python investigar_r
         _tabelas()
         so = sys.argv[sys.argv.index("--sku") + 1] if "--sku" in sys.argv else None
         balancar_tudo(fazer="--fazer" in sys.argv, so_sku=so, confiar="--confiar" in sys.argv, forcar="--forcar" in sys.argv, forcar_todos="--forcar-todos" in sys.argv)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--zerar-nao-contados":
+        sys.path.insert(0, BASE_DIR)
+        _tabelas()
+        mx = sys.argv[sys.argv.index("--max") + 1] if "--max" in sys.argv else None
+        so = sys.argv[sys.argv.index("--sku") + 1] if "--sku" in sys.argv else None
+        zerar_nao_contados(fazer="--fazer" in sys.argv, maximo=mx, so_sku=so)
     elif len(sys.argv) >= 2 and sys.argv[1] == "--pendentes":
         sys.path.insert(0, BASE_DIR)
         _tabelas()
