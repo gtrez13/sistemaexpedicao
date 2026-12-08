@@ -2255,7 +2255,12 @@ def zerar_nao_contados(fazer=False, maximo=None, so_sku=None):
             return 0
         gid = int(g["id"])
         rows = [dict(r) for r in c.execute("SELECT sku_key, sku, nome, status, bling FROM inv_geral_sku WHERE geral_id=? AND status='nao_contado' ORDER BY nome", (gid,)).fetchall()]
-        kits = {str(r["sku_key"]).strip().lower().lstrip("0") for r in c.execute("SELECT sku_key FROM inv_scan_cod WHERE kit=1").fetchall()} if rows else set()
+        kits = set()
+        if rows:
+            for r in c.execute("SELECT codigo, sku FROM inv_scan_cod WHERE kit=1").fetchall():
+                for v in (r["codigo"], r["sku"]):
+                    if v:
+                        kits.add(str(v).strip().lower().lstrip("0"))
     if so_sku:
         rows = [r for r in rows if _key(r["sku"]) == _key(so_sku)]
     print(f"\n{'APLICANDO' if fazer else 'SIMULAÇÃO (nada escrito)'}: zerar não contados do inventário geral #{gid} — {len(rows)} produto(s) sem contagem, limite {maximo:g}\n", flush=True)
