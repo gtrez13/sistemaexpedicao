@@ -181,6 +181,9 @@ def _vinculos_wms():
     return por_cod, por_ean
 
 
+NOSSOS_CNPJS = {x for x in _re.sub(r"[^0-9,]", "", os.environ.get("NOSSOS_CNPJS", "37672907000107")).split(",") if x}
+
+
 def custo_por_nota(b, skus, precisa, meses=12):
     """Varre as NF-e de ENTRADA do Bling (mais nova primeiro), baixa o XML de cada uma e guarda, por SKU, o custo da
     nota mais recente. Para cedo quando todos os SKUs de `precisa` (com saldo) já têm custo."""
@@ -194,12 +197,20 @@ def custo_por_nota(b, skus, precisa, meses=12):
     while True:
         res = b.get("/nfe", {"tipo": 0, "dataEmissaoInicial": ini, "dataEmissaoFinal": fim, "pagina": pagina, "limite": 100})
         data = (res or {}).get("data") or []
-        notas += [n for n in data if int(n.get("situacao") or 0) != 2]       # 2 = cancelada
+        for n in data:
+            if int(n.get("situacao") or 0) == 2:                              # 2 = cancelada
+                continue
+            # 09/12: "tipo 0" no Bling traz 31 mil notas no ano — quase tudo é devolução de venda que a própria LHVMED emite
+            # (contato = cliente, CPF). Nota de COMPRA tem como contato o fornecedor: CNPJ, e não é o nosso.
+            doc = _re.sub(r"\D", "", str((n.get("contato") or {}).get("numeroDocumento") or ""))
+            if len(doc) != 14 or doc in NOSSOS_CNPJS:
+                continue
+            notas.append(n)
         if len(data) < 100:
             break
         pagina += 1
     notas.sort(key=lambda n: str(n.get("dataEmissao") or ""), reverse=True)
-    print(f"   {len(notas)} nota(s); {len(precisa)} produto(s) com saldo pra achar custo (~{len(notas) * 2 * PAUSA / 60:.0f} min no máximo)", flush=True)
+    print(f"   {len(notas)} nota(s) de fornecedor (CNPJ); {len(precisa)} produto(s) com saldo pra achar custo (~{len(notas) * 2 * PAUSA / 60:.0f} min no máximo)", flush=True)
     achou, falta = {}, set(s.upper() for s in precisa)
     sem_vinculo = 0
     for i, n in enumerate(notas, 1):
