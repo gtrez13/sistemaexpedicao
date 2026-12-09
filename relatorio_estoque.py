@@ -22,10 +22,61 @@ try:
 except Exception:
     pass
 
-from catalogo_sync import LIMITE, Bling, Parar  # noqa: E402
+import requests  # noqa: E402
+from catalogo_sync import BASE, LIMITE, TIMEOUT, Bling, Parar  # noqa: E402
 from db import db_session  # noqa: E402
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# 09/12: tomou 429 logo na 2ª página. O WMS no ar usa o MESMO token e o limite do Bling é por conta (~3 req/s): o relatório
+# anda devagar (1 req/s por padrão) e, se tomar 429, espera pouco e vai dobrando (2, 4, 8… até 60 s) em vez de 60 s fixos.
+PAUSA = float(os.environ.get("RELATORIO_PAUSA", "1.0") or 1.0)
+
+
+class BlingDevagar(Bling):
+    def get(self, path, params=None):
+        espera_429 = 2
+        for _ in range(12):
+            t = self.bs._load_tokens() or {}
+            try:
+                exp = float(t.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                exp = 0.0
+            if not t.get("access_token") or time.time() > exp - 120:
+                raise Parar("token vencido — espere o cron renovar (renovar_bling_tokens.sh)")
+            falta = self.ultima + PAUSA - time.time()
+            if falta > 0:
+                time.sleep(falta)
+            self.ultima = time.time()
+            self.chamadas += 1
+            try:
+                r = requests.get(BASE + path, params=params, timeout=TIMEOUT,
+                                 headers={"Authorization": f"Bearer {t['access_token']}", "Accept": "application/json"})
+            except requests.RequestException as e:
+                print(f"   rede: {e} — de novo em 10 s", flush=True)
+                time.sleep(10)
+                continue
+            if r.status_code == 200:
+                return r.json()
+            if r.status_code == 429:
+                txt = r.text.lower()
+                if "di\u00e1ri" in txt or "diari" in txt or "daily" in txt or "por dia" in txt:
+                    raise Parar("limite DIÁRIO do Bling estourado — rode amanhã (ou à noite, depois da virada)")
+                try:
+                    ra = int(r.headers.get("Retry-After") or 0)
+                except ValueError:
+                    ra = 0
+                seg = max(ra, espera_429)
+                print(f"   429 — esperando {seg} s", flush=True)
+                time.sleep(seg)
+                espera_429 = min(espera_429 * 2, 60)
+                continue
+            if r.status_code in (401, 403):
+                raise Parar(f"Bling respondeu {r.status_code} — token/permissão")
+            if r.status_code == 404:
+                return None
+            print(f"   HTTP {r.status_code}: {r.text[:160]} — de novo em 5 s", flush=True)
+            time.sleep(5)
+        raise Parar("muitas falhas seguidas")
 
 
 def _num(x):
@@ -98,7 +149,7 @@ def main():
 
     import naoachado_routes as NA
     dep = str(NA._deposito())
-    b = Bling()
+    b = BlingDevagar()
     ini = time.time()
 
     # 1) catálogo
@@ -126,7 +177,7 @@ def main():
     print(f">> saldos por depósito (Local = {dep})…", flush=True)
     por_id = {p["id"]: p for p in produtos}
     ids = list(por_id)
-    LOTE = 50
+    LOTE = 100
     for i in range(0, len(ids), LOTE):
         bloco = ids[i:i + LOTE]
         res = b.get("/estoques/saldos", [("idsProdutos[]", str(x)) for x in bloco])
@@ -144,13 +195,14 @@ def main():
         if p["saldo"] is None:
             p["saldo"] = 0.0
 
+    est = (lambda p: p["saldo_total"] if a.total else p["saldo"])
     if a.so_com_saldo:
-        produtos = [p for p in produtos if (p["saldo_total"] if a.total else p["saldo"]) and (p["saldo_total"] if a.total else p["saldo"]) > 0]
+        produtos = [p for p in produtos if (est(p) or 0) > 0]
 
     # 3) custo: detalhe do produto (só quem ainda não tem)
     if not a.sem_detalhe:
-        falta = [p for p in produtos if not p["custo"]]
-        print(f">> custo no detalhe do produto: {len(falta)} produto(s) ({len(falta) * 0.4 / 60:.0f} min)…", flush=True)
+        falta = [p for p in produtos if not p["custo"] and (est(p) or 0) > 0]   # sem saldo não pesa: não gasta chamada
+        print(f">> custo no detalhe do produto: {len(falta)} produto(s) com saldo e sem custo na lista (~{len(falta) * PAUSA / 60:.0f} min)…", flush=True)
         for i, p in enumerate(falta, 1):
             det = b.get(f"/produtos/{p['id']}")
             p["custo"], p["custo_origem"] = _custo_do_detalhe((det or {}).get("data") or {})
@@ -167,7 +219,6 @@ def main():
             p["custo"], p["custo_origem"] = p["custo_nf_wms"], f"última NF no WMS ({p['nf_wms']})"
 
     produtos.sort(key=lambda p: (p["nome"] or "").lower())
-    est = (lambda p: p["saldo_total"] if a.total else p["saldo"])
     print(f">> {len(produtos)} produtos, {sum(1 for p in produtos if p['custo'])} com custo, {b.chamadas} chamadas, {int(time.time() - ini)} s", flush=True)
 
     # 5) arquivos
