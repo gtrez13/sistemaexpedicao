@@ -2326,6 +2326,91 @@ def zerar_nao_contados(fazer=False, maximo=None, so_sku=None):
     return len(zerados)
 
 
+# ─────────────────────────── acertar um produto na mão (Biel 09/12: "ajusta o estoque desses produtos") ───────────────────────────
+def _achar_produto(c, termo):
+    """SKU exato ou pedaço do nome -> [(sku, nome)]. Pelo SKU retorna 1; pelo nome pode retornar vários (aí o CLI pede pra escolher)."""
+    t = str(termo or "").strip()
+    kz = _key(t).lstrip("0")
+    achou = {}
+    for sql, arg in (("SELECT sku, nome FROM produtos WHERE UPPER(sku)=UPPER(?)", t),
+                     ("SELECT sku_key AS sku, nome FROM mapa_produto_cache WHERE LTRIM(sku_key,'0')=?", kz),
+                     ("SELECT sku, nome FROM inv_geral_sku WHERE LTRIM(sku_key,'0')=? ORDER BY geral_id DESC", kz),
+                     ("SELECT sku, nome FROM inv_scan WHERE LTRIM(sku_key,'0')=? ORDER BY id DESC", kz)):
+        try:
+            for r in c.execute(sql, (arg,)).fetchall():
+                if r["sku"]:
+                    achou.setdefault(_key(r["sku"]), (r["sku"], r["nome"]))
+                    break
+        except Exception:
+            pass
+        if achou:
+            return list(achou.values())
+    like = "%" + "%".join(t.lower().split()) + "%"
+    for sql in ("SELECT sku, nome FROM produtos WHERE LOWER(nome) LIKE ?",
+                "SELECT sku, nome FROM inv_geral_sku WHERE LOWER(nome) LIKE ?",
+                "SELECT sku_key AS sku, nome FROM mapa_produto_cache WHERE LOWER(nome) LIKE ?"):
+        try:
+            for r in c.execute(sql, (like,)).fetchall():
+                if r["sku"] and r["nome"]:
+                    achou.setdefault(_key(r["sku"]), (r["sku"], r["nome"]))
+        except Exception:
+            pass
+    return list(achou.values())
+
+
+def acertar(termo, qtd, motivo="", fazer=False):
+    """CLI --acertar <SKU ou nome> <QTD> [--motivo "..."] [--fazer]: põe o Local do Bling em QTD (balanço com justificativa),
+    registra contagem no WMS pra bater, e fecha divergência aberta do produto."""
+    import naoachado_routes as NA
+    qtd = float(qtd)
+    with db_session() as c:
+        opcoes = _achar_produto(c, termo)
+    if not opcoes:
+        print(f"Não achei produto por '{termo}'. Passe o SKU.")
+        return False
+    if len(opcoes) > 1:
+        print(f"'{termo}' bate com {len(opcoes)} produtos; passe o SKU de um deles:")
+        for sku, nome in opcoes[:15]:
+            print(f"  {sku:<16} {nome}")
+        return False
+    sku, nome = opcoes[0]
+    bs = _bling()
+    dep = NA._deposito()
+    pid = NA._produto_id(bs, sku)
+    antes = NA._saldo_no_deposito(bs, pid, dep)
+    print(f"{nome} [{sku}]: Bling (Local) agora {antes:g} -> {qtd:g}" + ("" if fazer else "   (simulação: use --fazer)"))
+    if not fazer:
+        return True
+    if abs(antes - qtd) > 1e-6:
+        obs = (f"Acerto de estoque {datetime.now(BRT).strftime('%d/%m')} pelo WMS: {antes:g} -> {qtd:g}. " + (motivo or "Contagem fisica confirmada pelo galpao."))[:250]
+        w = NA._bling_req(bs._post, "/estoques", json={"produto": {"id": pid}, "deposito": {"id": int(dep)}, "operacao": "B", "quantidade": qtd, "observacoes": obs})
+        if w.status_code not in (200, 201):
+            print(f"Bling recusou: HTTP {w.status_code} {w.text[:200]}")
+            return False
+        depois = NA._saldo_no_deposito(bs, pid, dep)
+        print(f"Bling: {antes:g} -> {depois:g}")
+    kz = _key(sku).lstrip("0")
+    dia = datetime.now(BRT).strftime("%Y-%m-%d")
+    uid = f"acerto-{dia}-{kz}-{int(qtd)}"
+    with db_session() as c:
+        g = c.execute("SELECT id FROM inv_geral WHERE status IN ('contando','buscando','procurando') ORDER BY id DESC LIMIT 1").fetchone()
+        tot = c.execute("SELECT COALESCE(SUM(qtd),0) AS t FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?",
+                        (datetime.fromtimestamp(int(c.execute("SELECT criado_em FROM inv_geral WHERE id=?", (g["id"],)).fetchone()["criado_em"]), BRT).strftime("%Y-%m-%d") if g else dia, kz)).fetchone()["t"]
+        delta = qtd - float(tot or 0)
+        if abs(delta) > 1e-6:
+            c.execute("INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, bate, por, em, rodada, sem_etq, uid) VALUES (?,?,?,?,?,?,1,'AJUSTE',?,1,0,?) ON CONFLICT (uid) DO NOTHING",
+                      (dia, sku, _key(sku), nome, delta, qtd, _agora(), uid))
+        c.execute("UPDATE inv_scan SET bling=?, bate=1 WHERE dia>=? AND LTRIM(sku_key,'0')=? AND COALESCE(descartado,0)=0", (qtd, dia[:4] + "-01-01", kz))
+        c.execute("UPDATE inv_divergencia SET status='resolvida', decidido_por='gestor', decidido_em=?, valor=?, bling_msg=? WHERE status='aberta' AND LTRIM(LOWER(sku_key),'0')=?",
+                  (_agora(), qtd, f"Acerto manual: Bling {antes:g} -> {qtd:g}. {motivo}"[:400], kz))
+        c.execute("UPDATE inv_recontar SET status='cancelada', terminou_em=? WHERE status IN ('pendente','recontando') AND LTRIM(LOWER(sku_key),'0')=?", (_agora(), kz))
+        if g:
+            c.execute("UPDATE inv_geral_sku SET status='ok', contado=?, bling=?, msg=?, em=? WHERE geral_id=? AND LTRIM(sku_key,'0')=?",
+                      (qtd, qtd, f"acerto manual: {antes:g} -> {qtd:g}", _agora(), g["id"], kz))
+    print(f"WMS: contagem ajustada pra {qtd:g}, divergência/recontagem fechadas.")
+    return True
+
+
 def _resumo_conferido(lanc_jan, saidas, remessas, ent, fora, na_jan, fontes, jan_ini=0, desde=None):
     """Tudo que o robô LEU na janela, fonte por fonte, com quantidade (zero aparece como zero) e uma linha do tempo única.
     Entra no laudo pro operador ver que ele olhou nota de entrada, Full, devolução, pedido, lançamento — não só o que virou achado."""
@@ -2815,6 +2900,11 @@ if __name__ == "__main__":                                 # python investigar_r
         _tabelas()
         so = sys.argv[sys.argv.index("--sku") + 1] if "--sku" in sys.argv else None
         balancar_tudo(fazer="--fazer" in sys.argv, so_sku=so, confiar="--confiar" in sys.argv, forcar="--forcar" in sys.argv, forcar_todos="--forcar-todos" in sys.argv)
+    elif len(sys.argv) >= 4 and sys.argv[1] == "--acertar":
+        sys.path.insert(0, BASE_DIR)
+        _tabelas()
+        mot = sys.argv[sys.argv.index("--motivo") + 1] if "--motivo" in sys.argv else ""
+        acertar(sys.argv[2], sys.argv[3], motivo=mot, fazer="--fazer" in sys.argv)
     elif len(sys.argv) >= 2 and sys.argv[1] == "--zerar-nao-contados":
         sys.path.insert(0, BASE_DIR)
         _tabelas()
