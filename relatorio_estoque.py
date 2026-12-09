@@ -182,6 +182,9 @@ def _vinculos_wms():
 
 
 NOSSOS_CNPJS = {x for x in _re.sub(r"[^0-9,]", "", os.environ.get("NOSSOS_CNPJS", "37672907000107")).split(",") if x}
+# raiz de CNPJ de quem emite nota pra nós sem ser compra: Mercado Livre / Ebazar (Full), Shopee, Amazon, Magalu
+NAO_FORNECEDOR = {"03007331", "03361252", "35635824", "15436940", "47960950"} | \
+    {x[:8] for x in _re.sub(r"[^0-9,]", "", os.environ.get("NAO_FORNECEDOR", "")).split(",") if x}
 
 
 def custo_por_nota(b, skus, precisa, meses=12):
@@ -202,15 +205,23 @@ def custo_por_nota(b, skus, precisa, meses=12):
                 continue
             # 09/12: "tipo 0" no Bling traz 31 mil notas no ano — quase tudo é devolução de venda que a própria LHVMED emite
             # (contato = cliente, CPF). Nota de COMPRA tem como contato o fornecedor: CNPJ, e não é o nosso.
-            doc = _re.sub(r"\D", "", str((n.get("contato") or {}).get("numeroDocumento") or ""))
-            if len(doc) != 14 or doc in NOSSOS_CNPJS:
+            # 09/12 (2ª): por contato ainda vieram 30 mil — o grosso é nota que NÓS emitimos (devolução de venda, retorno do
+            # Full) ou que marketplace emite. Quem emitiu está na chave de acesso (posições 7-20): compra = emitida pelo fornecedor.
+            ch = _re.sub(r"\D", "", str(n.get("chaveAcesso") or ""))
+            emit = ch[6:20] if len(ch) == 44 else ""
+            if not emit or emit in NOSSOS_CNPJS or emit[:8] in NAO_FORNECEDOR:
                 continue
+            n["_emit"] = emit
             notas.append(n)
         if len(data) < 100:
             break
         pagina += 1
     notas.sort(key=lambda n: str(n.get("dataEmissao") or ""), reverse=True)
-    print(f"   {len(notas)} nota(s) de fornecedor (CNPJ); {len(precisa)} produto(s) com saldo pra achar custo (~{len(notas) * 2 * PAUSA / 60:.0f} min no máximo)", flush=True)
+    from collections import Counter
+    top = Counter(n["_emit"] for n in notas).most_common(8)
+    if top:
+        print("   quem mais emitiu (CNPJ: notas): " + ", ".join(f"{c}: {q}" for c, q in top), flush=True)
+    print(f"   {len(notas)} nota(s) emitidas por fornecedor; {len(precisa)} produto(s) com saldo pra achar custo (~{len(notas) * 2 * PAUSA / 60:.0f} min no máximo)", flush=True)
     achou, falta = {}, set(s.upper() for s in precisa)
     sem_vinculo = 0
     for i, n in enumerate(notas, 1):
