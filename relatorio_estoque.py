@@ -164,9 +164,25 @@ def _itens_xml(txt):
     return cnpj, _g(ide, "n:nNF"), _g(ide, "n:dhEmi")[:10], _g(emit, "n:xNome"), out
 
 
+POR_MULT = {}     # 10/12: (cnpj, cprod) -> unidades por pacote (CX C/12), do Recebimento do WMS
+
+
 def _vinculos_wms():
     """(cnpj, cprod) -> sku e ean -> sku, do que o Recebimento do WMS já ligou."""
     por_cod, por_ean = {}, {}
+    POR_MULT.clear()
+    try:
+        with db_session() as c:
+            for r in c.execute("""SELECT n.fornecedor_cnpj, i.cprod, MAX(i.mult) AS m FROM receb_itens i JOIN receb_notas n ON n.id = i.nota_id
+                                   WHERE i.mult IS NOT NULL GROUP BY n.fornecedor_cnpj, i.cprod""").fetchall():
+                try:
+                    m = int(float(r["m"] or 1))
+                except (TypeError, ValueError):
+                    m = 1
+                if m > 1:
+                    POR_MULT[(str(r["fornecedor_cnpj"]), str(r["cprod"] or "").strip().upper())] = m
+    except Exception:
+        pass                                            # banco sem a coluna mult ainda: segue sem pacote
     try:
         with db_session() as c:
             for r in c.execute("SELECT fornecedor_cnpj, cprod, sku FROM receb_vinculos").fetchall():
@@ -178,7 +194,44 @@ def _vinculos_wms():
                     por_ean.setdefault(str(r["ean"]), r["sku"])
     except Exception as e:
         print(f"   (sem vínculos do Recebimento do WMS: {e})", flush=True)
+    # 10/12: EAN da caixa que o galpão bipou no inventário -> SKU (fora kit, que é outro SKU)
+    try:
+        with db_session() as c:
+            for r in c.execute("SELECT codigo, sku FROM inv_scan_cod WHERE COALESCE(kit, 0) = 0 AND sku IS NOT NULL AND sku <> ''").fetchall():
+                cod = _re.sub(r"\D", "", str(r["codigo"] or ""))
+                if len(cod) in (8, 12, 13, 14):
+                    por_ean.setdefault(cod, r["sku"])
+    except Exception as e:
+        print(f"   (sem códigos bipados do inventário: {e})", flush=True)
     return por_cod, por_ean
+
+
+# 10/12: cache em disco — parou no meio (Ctrl+C / pkill) ou rodou de novo, não baixa de novo o que já leu
+import json as _json
+import signal as _signal
+CACHE_DIR = os.path.join(BASE_DIR, "downloads", "investigar", ".cache_relatorio")
+LISTA_TTL_H = float(os.environ.get("RELATORIO_LISTA_TTL_H", "12"))
+INTERROMPIDO = {"sim": False}
+
+
+def _cache_ler(nome, padrao):
+    try:
+        with open(os.path.join(CACHE_DIR, nome), encoding="utf-8") as f:
+            return _json.load(f)
+    except Exception:
+        return padrao
+
+
+def _cache_gravar(nome, obj):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    arq = os.path.join(CACHE_DIR, nome)
+    with open(arq + ".tmp", "w", encoding="utf-8") as f:
+        _json.dump(obj, f, ensure_ascii=False)
+    os.replace(arq + ".tmp", arq)
+
+
+def _sigterm(*_):
+    raise KeyboardInterrupt
 
 
 NOSSOS_CNPJS = {x for x in _re.sub(r"[^0-9,]", "", os.environ.get("NOSSOS_CNPJS", "37672907000107")).split(",") if x}
@@ -187,7 +240,7 @@ NAO_FORNECEDOR = {"03007331", "03361252", "35635824", "15436940", "47960950"} | 
     {x[:8] for x in _re.sub(r"[^0-9,]", "", os.environ.get("NAO_FORNECEDOR", "")).split(",") if x}
 
 
-def custo_por_nota(b, skus, precisa, meses=12):
+def custo_por_nota(b, skus, precisa, meses=12, relistar=False):
     """Varre as NF-e de ENTRADA do Bling (mais nova primeiro), baixa o XML de cada uma e guarda, por SKU, o custo da
     nota mais recente. Para cedo quando todos os SKUs de `precisa` (com saldo) já têm custo."""
     from datetime import timedelta
@@ -196,8 +249,16 @@ def custo_por_nota(b, skus, precisa, meses=12):
     ini = (datetime.now() - timedelta(days=30 * meses)).strftime("%Y-%m-%d")
     fim = datetime.now().strftime("%Y-%m-%d")
     notas, pagina = [], 1
-    print(f">> NF-e de entrada no Bling desde {ini}…", flush=True)
-    while True:
+    lc = _cache_ler("notas_lista.json", {})
+    listar = True
+    if not relistar and lc.get("ini") == ini and time.time() - float(lc.get("em") or 0) < LISTA_TTL_H * 3600:
+        notas, listar = lc.get("notas") or [], False
+        print(f">> NF-e de entrada: usando a lista de {datetime.fromtimestamp(lc['em']).strftime('%d/%m %H:%M')} "
+              f"({len(notas)} de fornecedor; --relistar pra ler de novo)", flush=True)
+    else:
+        print(f">> NF-e de entrada no Bling desde {ini}… (~{300 * PAUSA / 60:.0f} min só pra listar)", flush=True)
+    try:
+      while listar:
         res = b.get("/nfe", {"tipo": 0, "dataEmissaoInicial": ini, "dataEmissaoFinal": fim, "pagina": pagina, "limite": 100})
         data = (res or {}).get("data") or []
         for n in data:
@@ -214,8 +275,15 @@ def custo_por_nota(b, skus, precisa, meses=12):
             n["_emit"] = emit
             notas.append(n)
         if len(data) < 100:
+            _cache_gravar("notas_lista.json", {"ini": ini, "em": time.time(), "notas": notas})
             break
+        if pagina % 20 == 0:
+            print(f"   lista: página {pagina} · {len(notas)} de fornecedor até agora", flush=True)
         pagina += 1
+    except KeyboardInterrupt:
+        INTERROMPIDO["sim"] = True
+        print("\n   PAROU ainda listando as notas: gravo a planilha sem custo de nota novo (só WMS/cadastro)", flush=True)
+        return {}
     notas.sort(key=lambda n: str(n.get("dataEmissao") or ""), reverse=True)
     from collections import Counter
     top = Counter(n["_emit"] for n in notas).most_common(8)
@@ -223,31 +291,46 @@ def custo_por_nota(b, skus, precisa, meses=12):
         print("   quem mais emitiu (CNPJ: notas): " + ", ".join(f"{c}: {q}" for c, q in top), flush=True)
     print(f"   {len(notas)} nota(s) emitidas por fornecedor; {len(precisa)} produto(s) com saldo pra achar custo (~{len(notas) * 2 * PAUSA / 60:.0f} min no máximo)", flush=True)
     achou, falta = {}, set(s.upper() for s in precisa)
-    sem_vinculo = 0
-    for i, n in enumerate(notas, 1):
+    sem_vinculo, ex_sem = 0, []
+    xc = _cache_ler("notas_xml.json", {})
+    ja = sum(1 for n in notas if str(n["id"]) in xc)
+    if ja:
+        print(f"   {ja} nota(s) já lidas antes (cache): só baixa as outras {len(notas) - ja} (~{(len(notas) - ja) * 2 * PAUSA / 60:.0f} min)", flush=True)
+    novas = 0
+    try:
+      for i, n in enumerate(notas, 1):
         if not falta:
             print(f"   todos os produtos com saldo já têm custo de nota (parou na {i - 1}ª nota)", flush=True)
             break
-        det = (b.get(f"/nfe/{n['id']}") or {}).get("data") or {}
-        url = det.get("xml")
-        if not url:
-            continue
-        try:
-            falta_t = b.ultima + PAUSA - time.time()
-            if falta_t > 0:
-                time.sleep(falta_t)
-            b.ultima = time.time()
-            x = _itens_xml(b.bs._download(url).decode("utf-8", "ignore"))
-        except Exception as e:
-            print(f"   NF {n.get('numero')}: XML não veio ({str(e)[:80]})", flush=True)
-            continue
-        if not x:
-            continue
-        cnpj, numero, emissao, forn, itens = x
-        itens_bl = det.get("itens") or []
+        x = xc.get(str(n["id"]))
+        if x is None:
+            det = (b.get(f"/nfe/{n['id']}") or {}).get("data") or {}
+            url = det.get("xml")
+            if not url:
+                continue
+            try:
+                falta_t = b.ultima + PAUSA - time.time()
+                if falta_t > 0:
+                    time.sleep(falta_t)
+                b.ultima = time.time()
+                r = _itens_xml(b.bs._download(url).decode("utf-8", "ignore"))
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                print(f"   NF {n.get('numero')}: XML não veio ({str(e)[:80]})", flush=True)
+                continue
+            if not r:
+                continue
+            x = {"r": list(r), "cods": [str(t.get("codigo") or "") for t in (det.get("itens") or [])]}
+            xc[str(n["id"])] = x
+            novas += 1
+            if novas % 10 == 0:
+                _cache_gravar("notas_xml.json", xc)
+        cnpj, numero, emissao, forn, itens = x["r"]
+        cods_bl = x.get("cods") or []
         for k, it in enumerate(itens):
             sku = None
-            cod_bl = str((itens_bl[k].get("codigo") if k < len(itens_bl) else "") or "").strip().upper()
+            cod_bl = str((cods_bl[k] if k < len(cods_bl) else "") or "").strip().upper()
             if cod_bl in sku_up:
                 sku = sku_up[cod_bl]
             sku = sku or por_cod.get((cnpj, it["cprod"].upper())) or (por_ean.get(it["ean"]) if it["ean"] else None)
@@ -255,16 +338,29 @@ def custo_por_nota(b, skus, precisa, meses=12):
                 sku = sku_up[it["cprod"].upper()]
             if not sku:
                 sem_vinculo += 1
+                if len(ex_sem) < 8:
+                    ex_sem.append(f"{it['xprod'][:40]} (cód {it['cprod']}, EAN {it['ean'] or '-'}, NF {numero})")
                 continue
             su = str(sku).upper()
             if su in achou:
                 continue                                    # já tem de uma nota mais nova
-            achou[su] = {"vun": it["vun"], "vun_imp": it["vun_imp"], "un": it["un"], "nf": numero, "data": emissao, "forn": forn}
+            k_pac = POR_MULT.get((cnpj, it["cprod"].upper()), 1)
+            achou[su] = {"vun": round(it["vun"] / k_pac, 4), "vun_imp": round(it["vun_imp"] / k_pac, 4) if it["vun_imp"] else None,
+                         "un": it["un"] + (f" (pacote de {k_pac}, custo por unidade)" if k_pac > 1 else ""),
+                         "nf": numero, "data": emissao, "forn": forn}
             falta.discard(su)
         if i % 25 == 0:
             print(f"   {i}/{len(notas)} notas · {len(achou)} produtos com custo de nota · faltam {len(falta)} com saldo", flush=True)
+    except KeyboardInterrupt:
+        INTERROMPIDO["sim"] = True
+        print(f"\n   PAROU no meio: gravo a planilha com o custo de nota das {len(achou)} produto(s) achados até aqui "
+              f"(rodando de novo, continua de onde parou)", flush=True)
+    if novas:
+        _cache_gravar("notas_xml.json", xc)
     if sem_vinculo:
-        print(f"   ({sem_vinculo} item(ns) de nota sem ligação com SKU — código do fornecedor que o WMS/Bling não conhecem)", flush=True)
+        print(f"   ({sem_vinculo} item(ns) de nota sem ligação com SKU — código do fornecedor que o WMS/Bling não conhecem). Exemplos:", flush=True)
+        for e in ex_sem:
+            print(f"     - {e}", flush=True)
     return achou
 
 
@@ -273,14 +369,25 @@ def _ultimo_custo_nf():
     out = {}
     try:
         with db_session() as c:
-            rows = c.execute("""SELECT i.sku, i.valor_unit, n.numero, n.criado_em
-                                  FROM receb_itens i JOIN receb_notas n ON n.id = i.nota_id
-                                 WHERE i.sku IS NOT NULL AND i.sku <> '' AND i.valor_unit IS NOT NULL
-                                 ORDER BY n.criado_em DESC, i.id DESC""").fetchall()
+            q = """SELECT i.sku, i.valor_unit, {m} AS mult, n.numero, n.criado_em
+                     FROM receb_itens i JOIN receb_notas n ON n.id = i.nota_id
+                    WHERE i.sku IS NOT NULL AND i.sku <> '' AND i.valor_unit IS NOT NULL
+                    ORDER BY n.criado_em DESC, i.id DESC"""
+            try:
+                rows = c.execute(q.format(m="i.mult")).fetchall()
+            except Exception:
+                rows = None
+        if rows is None:                                # banco sem a coluna mult: sessão nova, sem pacote
+            with db_session() as c:
+                rows = c.execute(q.format(m="NULL")).fetchall()
         for r in rows:
             k = str(r["sku"]).strip().upper()
             if k not in out:
-                out[k] = (float(r["valor_unit"] or 0), r["numero"], r["criado_em"])
+                try:
+                    m = max(1, int(float(r["mult"] or 1)))
+                except (TypeError, ValueError):
+                    m = 1
+                out[k] = (round(float(r["valor_unit"] or 0) / m, 4), r["numero"], r["criado_em"])
     except Exception as e:
         print(f"   (sem custo das NFs do WMS: {e})", flush=True)
     return out
@@ -293,6 +400,7 @@ def main():
     ap.add_argument("--sem-detalhe", action="store_true", help="não busca o custo no detalhe do produto (muito mais rápido)")
     ap.add_argument("--meses", type=int, default=12, help="quantos meses de NF de entrada varrer (padrão 12)")
     ap.add_argument("--sem-nota", action="store_true", help="não lê os XMLs das notas de entrada")
+    ap.add_argument("--relistar", action="store_true", help="lê de novo a lista de notas do Bling (senão usa a de até 12 h atrás)")
     a = ap.parse_args()
 
     import naoachado_routes as NA
@@ -347,9 +455,17 @@ def main():
     if a.so_com_saldo:
         produtos = [p for p in produtos if (est(p) or 0) > 0]
 
-    # 3) custo: detalhe do produto (só quem ainda não tem)
-    if not a.sem_detalhe:
-        falta = [p for p in produtos if not p["custo"] and (est(p) or 0) > 0]   # sem saldo não pesa: não gasta chamada
+    # 3) custo de NOTA primeiro (é o que vale); 10/12: Ctrl+C ou pkill aqui não perde nada — grava com o que achou
+    nota = {}
+    if not a.sem_nota:
+        _signal.signal(_signal.SIGTERM, _sigterm)
+        nota = custo_por_nota(b, [p["sku"] for p in produtos], [p["sku"] for p in produtos if (est(p) or 0) > 0],
+                              meses=a.meses, relistar=a.relistar)
+        _signal.signal(_signal.SIGTERM, _signal.SIG_DFL)
+
+    # 3b) cadastro: detalhe do produto só de quem tem saldo e ficou sem nota (e não se parou no meio)
+    if not a.sem_detalhe and not INTERROMPIDO["sim"]:
+        falta = [p for p in produtos if not p["custo"] and (est(p) or 0) > 0 and p["sku"].upper() not in nota]
         print(f">> custo no detalhe do produto: {len(falta)} produto(s) com saldo e sem custo na lista (~{len(falta) * PAUSA / 60:.0f} min)…", flush=True)
         for i, p in enumerate(falta, 1):
             det = b.get(f"/produtos/{p['id']}")
@@ -366,10 +482,7 @@ def main():
         if not p["custo"] and p["custo_nf_wms"]:
             p["custo"], p["custo_origem"] = p["custo_nf_wms"], f"última NF no WMS ({p['nf_wms']})"
 
-    # 5) custo de NOTA (XML das NF-e de entrada no Bling): é este que vale na coluna principal
-    nota = {}
-    if not a.sem_nota:
-        nota = custo_por_nota(b, [p["sku"] for p in produtos], [p["sku"] for p in produtos if (est(p) or 0) > 0], meses=a.meses)
+    # 5) junta: XML da NF de entrada no Bling > XML conferido no Recebimento do WMS > cadastro
     for p in produtos:
         p["custo_cadastro"] = p["custo"] if p["custo_origem"] and not str(p["custo_origem"]).startswith("última NF") else None
         n = nota.get(p["sku"].upper())
