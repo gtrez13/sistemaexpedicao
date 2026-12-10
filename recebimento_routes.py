@@ -253,7 +253,7 @@ def _bling():
 # ── pedidos de compra do fornecedor: cache rápido (memória + banco), atualiza em segundo plano ──
 PC_FRESCO_S = int(os.environ.get("RECEB_PC_FRESCO_S", "120"))      # até 2 min: usa direto
 PC_VELHO_MAX_S = 6 * 3600                                          # até 6 h: usa e atualiza em segundo plano
-PC_DET_TTL_S = 30 * 60                                             # detalhe de cada pedido (itens) vale 30 min
+PC_DET_TTL_S = 10 * 60                                             # detalhe de cada pedido (itens) vale 10 min
 _pc_det_cache: dict = {}        # pc_id -> (ts, total, dict pronto)
 _pc_atualizando: set = set()
 _pc_lock = threading.Lock()
@@ -279,7 +279,7 @@ def _pc_formatar(pc, det):
                       for i in det.get("itens") or []]}
 
 
-def _buscar_pcs(cnpj: str) -> list | None:
+def _buscar_pcs(cnpj: str, fresco: bool = False) -> list | None:
     """Vai ao Bling: lista os pedidos em aberto/em andamento e só detalha os que mudaram (3 em paralelo, no ritmo da API)."""
     from concurrent.futures import ThreadPoolExecutor
     b = _bling()
@@ -307,7 +307,8 @@ def _buscar_pcs(cnpj: str) -> list | None:
     agora = time.time()
 
     def detalhe(pc):
-        c0 = _pc_det_cache.get(pc["id"])
+        c0 = None if fresco else _pc_det_cache.get(pc["id"])
+        # 10/12 (GIFEL 3288): trocaram os preços de 2 itens no Bling e o total ficou igual -> o detalhe velho continuava valendo
         if c0 and agora - c0[0] < PC_DET_TTL_S and str(c0[1]) == str(pc.get("total")):
             return c0[2]
         bb = _bling()
@@ -383,7 +384,7 @@ def pedidos_compra_do_fornecedor(cnpj: str, fresco: bool = False) -> list:
         if idade < PC_VELHO_MAX_S:
             _atualizar_em_segundo_plano(cnpj)
             return ent[1]
-    out = _buscar_pcs(cnpj)
+    out = _buscar_pcs(cnpj, fresco=fresco)
     if out is None:
         return ent[1] if ent else []
     _pc_guardar(cnpj, out)
@@ -544,6 +545,9 @@ def _nota_dict(c, nid: int, com_pc: bool = True) -> dict | None:
 PRECO_TOL = float(os.environ.get("RECEB_PRECO_TOL", "0.01"))   # R$ por unidade (só arredondamento)
 # Biel 12/11: diferença de até R$ 0,10 (arredondamento) PASSA — na linha e no total dos produtos; acima disso recusa
 TOL_TOTAL = float(os.environ.get("RECEB_TOL_TOTAL", "0.10"))
+# 10/12: o pedido no Bling guarda o unitário com 3 casas (0,237); a nota por pacote dá 4,75/20 = 0,2375.
+# Diferença por unidade até meia casa (0,0005) é arredondamento do PEDIDO, não aumento de preço.
+ARRED_UNIT = float(os.environ.get("RECEB_ARRED_UNIT", "0.0005"))
 # Biel 12/11 (tarde): os produtos não vêm com etiqueta nossa -> etiqueta impressa ao abrir a nota e conferência por botão
 # ("Está tudo certo" / quantidade diferente). Digitar volta a ser de todos (RECEB_DIGITAR_SO_GESTOR=1 trava de novo).
 DIGITAR_SO_GESTOR = os.environ.get("RECEB_DIGITAR_SO_GESTOR", "0") == "1"
@@ -625,8 +629,22 @@ def _mult(it) -> int:
         return 1
 
 
-def _pacote_k(it, x):
-    """k se o item da nota é um pacote de k do item x do pedido (preço e nome batem); senão None."""
+def _nums(t, fora=()):
+    """Números da descrição normalizados ('2,5MM' e '2.5MM' -> 2.5; '4,0' -> 4.0), sem os de `fora` (ex.: o tamanho do pacote)."""
+    out = set()
+    for m in re.findall(r"\d+(?:[.,]\d+)?", str(t or "")):
+        try:
+            v = float(m.replace(",", "."))
+        except ValueError:
+            continue
+        if v not in fora:
+            out.add(v)
+    return out
+
+
+def _pacote_k(it, x, exige_nome=True):
+    """k se o item da nota é um pacote de k do item x do pedido (preço bate); senão None.
+    10/12: tolerância do preço por pacote = meio centavo por unidade (preço unitário do pedido arredondado) ou 0,3%."""
     try:
         vu_nf, vu_pc = float(it.get("valor_unit") or 0), float(x.get("valor") or 0)
     except (TypeError, ValueError):
@@ -634,41 +652,88 @@ def _pacote_k(it, x):
     if vu_pc <= 0 or vu_nf <= vu_pc:
         return None
     k = round(vu_nf / vu_pc)
-    if k < 2 or abs(vu_nf - k * vu_pc) > max(PRECO_TOL, 0.002 * vu_nf):
+    if k < 2 or abs(vu_nf - k * vu_pc) > max(PRECO_TOL, 0.006 * k, 0.003 * vu_nf):
         return None
-    ks = {int(m.group(1)) for m in _RX_PACOTE.finditer(str(it.get("descricao") or ""))}
+    ks = _ks(it)
     if ks and k not in ks:
         return None
-    if not ks and _sim(it.get("descricao"), x.get("descricao")) < 0.34:
+    if exige_nome and not ks and _sim(it.get("descricao"), x.get("descricao")) < 0.34:
         return None
     return k
 
 
+def _ks(it):
+    return {int(m.group(1)) for m in _RX_PACOTE.finditer(str(it.get("descricao") or ""))}
+
+
+def _nota_nome(it, x, k=None):
+    """Quanto o nome do item da nota parece com o do pedido: palavras em comum + números iguais (2,5MM x 2.5MM)."""
+    fora = {float(k)} if k else set()
+    return _sim(it.get("descricao"), x.get("descricao")) + len(_nums(it.get("descricao"), fora) & _nums(x.get("descricao"), fora))
+
+
+def _melhor(cands, chave):
+    """O candidato de maior nota, só se for o único com essa nota (empate = não decide)."""
+    if not cands:
+        return None
+    cands = sorted(cands, key=chave, reverse=True)
+    if len(cands) > 1 and abs(chave(cands[0]) - chave(cands[1])) < 1e-9:
+        return None
+    return cands[0]
+
+
+def _qtd_un(g):
+    return sum(float(i["qtd_nf"] or 0) * _mult(i) for i in g["nf"])
+
+
 def _pacotes(grupos, sobras):
-    """Passo 5 do _grupos: item da nota que ficou SEM pedido e é pacote de um item do pedido que sobrou (ou que veio a menos)."""
+    """Passos 5-7 do _grupos (Biel 09-10/12):
+    5) item da nota SEM pedido que é pacote de um item do pedido que sobrou ou veio a menos (PC10, KIT C/20, CX C/36);
+    6) item da nota JÁ casado com o pedido, mas a quantidade só fecha se ele for pacote (BOLSA BABY CX C/36: 2 x 72);
+    7) sobrou um de cada lado com a mesma quantidade e o mesmo preço (ou nome claramente igual): é o mesmo produto
+       (GIFEL: 'CILINDRO DE ACO CM CAP 50 LTS' x 'CILINDRO AÇO 50 LITROS')."""
     def faltando(g):
-        if not g["pc"]:
-            return 0.0
-        return sum(float(x.get("qtd") or 0) for x in g["pc"]) - sum(float(i["qtd_nf"] or 0) * _mult(i) for i in g["nf"])
+        return sum(float(x.get("qtd") or 0) for x in g["pc"]) - _qtd_un(g) if g["pc"] else 0.0
+
+    # 6) dentro do grupo
+    for g in grupos:
+        if not g["pc"] or abs(faltando(g)) < 1e-6 or len({float(x.get("valor") or 0) for x in g["pc"]}) != 1:
+            continue
+        x0 = g["pc"][0]
+        for it in g["nf"]:
+            if _mult(it) > 1:
+                continue
+            k = _pacote_k(it, x0)
+            if not k:
+                continue
+            q = float(it["qtd_nf"] or 0)
+            if abs(faltando(g) - q * (k - 1)) < 1e-6 or k in _ks(it):
+                it["mult"], it["_pacote"] = k, True
+
+    # 5) item da nota sem pedido
     for g in [g for g in grupos if not g["pc"]]:
         for it in list(g["nf"]):
             q = float(it["qtd_nf"] or 0)
-            achados = []
+            exatos, possiveis = [], []
             for x in sobras:
                 k = _pacote_k(it, x)
-                if k and abs(q * k - float(x.get("qtd") or 0)) < 1e-6:
-                    achados.append(("sobra", x, k))
+                if k:
+                    (exatos if abs(q * k - float(x.get("qtd") or 0)) < 1e-6 else possiveis).append(("sobra", x, k, x))
             for g2 in grupos:
-                if g2 is g or not g2["pc"] or len({id(x) for x in g2["pc"]}) != 1:
+                if g2 is g or not g2["pc"] or len({float(x.get("valor") or 0) for x in g2["pc"]}) != 1:
                     continue
                 k = _pacote_k(it, g2["pc"][0])
-                if k and abs(q * k - faltando(g2)) < 1e-6:
-                    achados.append(("grupo", g2, k))
-            if len(achados) != 1:
+                if k:
+                    (exatos if abs(q * k - faltando(g2)) < 1e-6 else possiveis).append(("grupo", g2, k, g2["pc"][0]))
+            esc = (exatos[0] if len(exatos) == 1 else _melhor(exatos, lambda c: _nota_nome(it, c[3], c[2])))
+            if not esc and not exatos:
+                # a conta não fecha, mas o nome diz o tamanho do pacote (KIT C/20) e o preço bate: casa e mostra a diferença em UNIDADES
+                explicitos = [c for c in possiveis if c[2] in _ks(it)]
+                esc = _melhor(explicitos, lambda c: _nota_nome(it, c[3], c[2]))
+            if not esc:
                 continue
-            tipo, alvo, k = achados[0]
-            it["mult"] = k
-            it["_pacote"] = True
+            tipo, alvo, k, _ = esc
+            it["mult"], it["_pacote"] = k, True
             g["nf"].remove(it)
             if tipo == "sobra":
                 sobras.remove(alvo)
@@ -676,6 +741,24 @@ def _pacotes(grupos, sobras):
             else:
                 alvo["nf"].append(it)
     grupos[:] = [g for g in grupos if g["nf"]]
+
+    # 7) sobrou dos dois lados: mesma quantidade e mesmo preço, ou nome claramente igual
+    for g in [g for g in grupos if not g["pc"] and len(g["nf"]) == 1]:
+        it = g["nf"][0]
+        q, vu = _qtd_un(g), float(it.get("valor_unit") or 0) / _mult(it)
+        cands = [x for x in sobras if abs(float(x.get("qtd") or 0) - q) < 1e-6]
+        mesmo_preco = [x for x in cands if abs(float(x.get("valor") or 0) - vu) <= max(PRECO_TOL, 0.002 * vu)
+                       and _nota_nome(it, x) >= 0.34]
+        nome_igual = [x for x in cands if _sim(it.get("descricao"), x.get("descricao")) >= 0.5
+                      and (_nums(it.get("descricao")) & _nums(x.get("descricao")))]
+        x = _melhor(mesmo_preco, lambda x: _nota_nome(it, x)) or _melhor(nome_igual, lambda x: _nota_nome(it, x))
+        if not x and len(cands) == 1 and len([gg for gg in grupos if not gg["pc"]]) == 1 and len(sobras) == 1 \
+                and abs(float(cands[0].get("valor") or 0) - vu) <= max(PRECO_TOL, 0.002 * vu):
+            x = cands[0]                      # um só de cada lado, mesma quantidade e preço
+        if x:
+            sobras.remove(x)
+            g["pc"].append(x)
+            it["_par"] = True
     return grupos, sobras
 
 
@@ -710,7 +793,7 @@ def _grupos(itens_nf, pc):
 
 
 def _conta_grupo(g):
-    """Números do grupo: quantidades e totais somados, diferença e a situação (ok / centavos / quantidade / preco)."""
+    """Números do grupo: quantidades e totais somados, diferença e a situação (ok / centavos / abaixo / arredondamento / quantidade / preco)."""
     q_nf = sum(float(i["qtd_nf"] or 0) * _mult(i) for i in g["nf"])          # 09/12: pacote de k conta k unidades
     t_nf = round(sum(round(float(i["qtd_nf"] or 0) * float(i.get("valor_unit") or 0), 2) for i in g["nf"]), 2)
     q_pc = sum(float(x.get("qtd") or 0) for x in g["pc"])
@@ -718,12 +801,19 @@ def _conta_grupo(g):
     precos_pc = [float(x.get("valor") or 0) for x in g["pc"]]
     dif = round(t_nf - t_pc, 2)
     # Biel 12/11: vale o DINHEIRO — até R$ 0,10 de diferença no produto passa (preço com mais casas, arredondamento)
-    preco_ruim = [] if abs(dif) <= TOL_TOTAL + 1e-9 else \
-        [i for i in g["nf"] if not any(abs(float(i.get("valor_unit") or 0) / _mult(i) - v) <= PRECO_TOL for v in precos_pc)]
+    # Biel 10/12: nota ABAIXO do pedido não é divergência (pagamos menos); só acusa quando a nota cobra MAIS.
+    preco_ruim = [] if dif <= TOL_TOTAL + 1e-9 else \
+        [i for i in g["nf"] if not any(float(i.get("valor_unit") or 0) / _mult(i) - v <= PRECO_TOL for v in precos_pc)]
+    arred = bool(g["nf"]) and bool(precos_pc) and all(
+        any(abs(float(i.get("valor_unit") or 0) / _mult(i) - v) <= ARRED_UNIT + 1e-9 for v in precos_pc) for i in g["nf"])
     if abs(q_nf - q_pc) > 1e-6:
         sit = "quantidade"
-    elif abs(dif) > TOL_TOTAL + 1e-9:
+    elif dif > TOL_TOTAL + 1e-9 and arred:
+        sit, preco_ruim = "arredondamento", []      # unitário igual até meia casa: o pedido é que está arredondado
+    elif dif > TOL_TOTAL + 1e-9:
         sit = "preco"
+    elif dif < -(TOL_TOTAL + 1e-9):
+        sit = "abaixo"
     elif abs(dif) >= 0.005:
         sit = "centavos"          # arredondamento até R$ 0,10: aceito
     else:
@@ -841,13 +931,19 @@ def _preencher_skus_pelo_pedido(c, d: dict):
     for g in grupos:
         skus_pc = {x.get("sku") for x in g["pc"] if x.get("sku")}
         for it in g["nf"]:
-            if it.get("_pacote") and it.get("id"):
-                c.execute("UPDATE receb_itens SET mult=? WHERE id=?", (str(_mult(it)), it["id"]))
+            if (it.get("_pacote") or it.get("_par")) and it.get("id"):
+                if it.get("_pacote"):
+                    c.execute("UPDATE receb_itens SET mult=? WHERE id=?", (str(_mult(it)), it["id"]))
                 if not it.get("sku") and len(skus_pc) == 1:
                     sku_pc = next(iter(skus_pc))
                     c.execute("UPDATE receb_itens SET sku=? WHERE id=?", (sku_pc, it["id"]))
                     it["sku"] = sku_pc
-                print(f"[RECEB] item {it['n_item']} ({str(it.get('descricao'))[:30]}) = pacote de {_mult(it)} do SKU {it.get('sku')}", flush=True)
+                    if it.get("cprod"):
+                        c.execute("""INSERT INTO receb_vinculos (fornecedor_cnpj, cprod, sku, criado_por, criado_em) VALUES (?,?,?,?,?)
+                                     ON CONFLICT (fornecedor_cnpj, cprod) DO NOTHING""", (d["fornecedor_cnpj"], it["cprod"], sku_pc,
+                                                                                    "pacote" if it.get("_pacote") else "par", _agora()))
+                print(f"[RECEB] item {it['n_item']} ({str(it.get('descricao'))[:30]}) = "
+                      + (f"pacote de {_mult(it)} do" if it.get("_pacote") else "mesmo produto (qtd+preço/nome) do") + f" SKU {it.get('sku')}", flush=True)
                 mudou = True
     for it in d["itens"]:
         if it["sku"]:
@@ -984,6 +1080,7 @@ def _divergencias(d: dict, conferencia: bool = True) -> list:
             m.append(f"Item {it['n_item']} ({nome}): sem lote/série ou validade (produto sem lote e que não vence: marque 'Sem lote / não vence')")
     if pc:
         grupos, sobras = _grupos(d["itens"], pc)
+        arred_tot = 0.0
         for g in grupos:
             nomes = "Item " + "+".join(str(i["n_item"]) for i in g["nf"]) + f" ({g['nf'][0]['descricao'][:40]})"
             if g.get("sku_conflito"):
@@ -994,6 +1091,8 @@ def _divergencias(d: dict, conferencia: bool = True) -> list:
                     m.append(f"Item {i['n_item']} ({i['descricao'][:40]}): NÃO está no pedido de compra {pc['numero']}")
                 continue
             n = _conta_grupo(g)
+            if n["sit"] == "arredondamento":
+                arred_tot += n["dif"]
             if n["sit"] == "quantidade":
                 m.append(f"{nomes}: QUANTIDADE não bate — NF {n['q_nf']:g} x pedido {n['q_pc']:g}")
             for i in n["preco_ruim"]:
@@ -1005,7 +1104,7 @@ def _divergencias(d: dict, conferencia: bool = True) -> list:
             m.append(f"Item do pedido {pc['numero']} NÃO veio na nota: {(pi.get('descricao') or pi.get('sku') or '')[:40]} ({float(pi.get('qtd') or 0):g})")
         tot_nf = round(sum(round(it["qtd_nf"] * float(it.get("valor_unit") or 0), 2) for it in d["itens"]), 2)
         tot_pc = round(sum(round(float(pi.get("qtd") or 0) * float(pi.get("valor") or 0), 2) for pi in pc["itens"]), 2)
-        if abs(tot_nf - tot_pc) > TOL_TOTAL + 1e-9:
+        if tot_nf - tot_pc - arred_tot > TOL_TOTAL + 1e-9:      # 10/12: só quando a nota cobra MAIS que o pedido (fora o arredondamento do pedido)
             cmp_ = _comparacao(d) or {}
             origem = ["item " + "+".join(str(n) for n in x["n_itens"]) for x in cmp_.get("linhas", []) if x["situacao"] in ("centavos", "preco") and abs(x["dif"]) >= 0.005]
             m.append(f"TOTAL dos produtos não bate — NF {_brl(tot_nf)} x pedido {_brl(tot_pc)} (diferença {_brl(tot_nf - tot_pc)}; aceito até {_brl(TOL_TOTAL)})"

@@ -54,7 +54,8 @@ b8b7754aa4401293c317d6d4c1690ca6f89b4376 6dee8f9
 984ac60faabf24ffedd0f95dd5a425d22e8086db c319617
 6a28316f85076dd0d50ea4177cdfe0f0c6ad82d7 bc520e0
 6e0f9a8498432fdd2ac7b7f77026c6bb74334375 c6ca386
-890817eddabb2660624e75608a27bc047398cae0 310be36"
+890817eddabb2660624e75608a27bc047398cae0 310be36
+e36c32c90a32c56aca722a447d3bd70358c03da4 2ee99a8"
 hash_git() { "$PY" -c "import hashlib,sys; d=open(sys.argv[1],'rb').read(); print(hashlib.sha1(b'blob %d\0' % len(d) + d).hexdigest())" "$1"; }
 
 H=$(hash_git recebimento_routes.py)
