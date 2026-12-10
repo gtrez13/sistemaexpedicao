@@ -45,13 +45,12 @@ HU901-2BA HU310-25CE 175661521450 7898947170189 HU615-1B 175661520879 1756615223
 7898947170304""".split()
 
 # Biel 10/12 16:13 — achados depois do inventário: (termo, quantidade, como ele falou)
-ACHADOS = [
-    ("dermafreeze mini", 16, ""), ("bisturi bp 100", 2, ""), ("alcool uniqmed", 2, "2 caixas de 100"),
-    ("pessario sem membrana 4", 1, "num 4"), ("bracadeira 1 via adulto", 1, ""), ("mp001", 1, ""),
-    ("kit bandagem 5 unidades rosa", 2, "kit com 5 unidades, 4,5x5"), ("detector fetal rosa", 1, ""),
-    ("mini otoscopio azul", 1, ""), ("microtubo 0,5ml", 2, ""), ("caneta otoscopio", 1, ""),
-    ("md100 aspirador medicate", 1, ""), ("seladora 25cm", 1, ""), ("colete marcha", 1, ""),
-    ("cuba ultrassonica 110", 1, ""), ("dermafreeze 210", 90, "210 gramas"), ("plug com membrana", 400, "400 unidades"),
+ACHADOS = [   # SKUs conferidos na simulação de 10/12 16:23. Fora (sem SKU certo): bisturi BP 100, álcool Uniqmed (2 cx de 100),
+              # pessário s/ membrana nº4, braçadeira 1 via adulto, kit bandagem rosa c/5, aspirador MD100, cuba ultrassônica 110
+    ("175661522165", 16, "dermafreeze mini"), ("MP001", 1, "mp001"), ("175661521724", 1, "detector fetal rosa"),
+    ("71352900466", 1, "mini otoscopio azul"), ("175661520917", 2, "microtubo 0,5ml"), ("175661522160", 1, "caneta otoscopio"),
+    ("175661521494", 1, "seladora 25cm"), ("175661522146", 1, "colete marcha"), ("175661522164", 90, "dermafreeze 210 gramas"),
+    ("175661522089", 400, "plug com membrana"),
 ]
 
 SISTEMA_UID = ("acerto-", "zerado-", "recont-", "fecha-")
@@ -133,6 +132,8 @@ def resolver_achados(c, achados):
     res = []
     for termo, q, como in achados:
         cands = _achar(cat, termo)
+        if not cands and re.fullmatch(r"[A-Za-z0-9().\-]{4,}", termo.strip()):
+            cands = [(100.0, termo.strip(), como or termo.strip())]      # SKU direto: o Bling confere se existe
         ok = bool(cands) and (cands[0][0] >= 99 or (cands[0][0] >= 70 and (len(cands) == 1 or cands[0][0] - cands[1][0] >= 15)))
         res.append({"termo": termo, "qtd": float(q), "como": como, "cands": cands[:5], "sku": cands[0][1] if ok else None,
                     "nome": cands[0][2] if ok else None})
@@ -292,7 +293,7 @@ def main():
             linhas.append(a)
             print(f"{sku:<16} {a['nome'][:34]:<34}  ERRO no Bling: {str(e)[:60]}")
             continue
-        fica = a["achado"] if a["escolha"] == "nunca contado" else agora + a["e_fim"] - a["aplicado"]
+        fica = agora + a["achado"] if a["escolha"] == "nunca contado" else agora + a["e_fim"] - a["aplicado"]
         fica = round(fica, 4)
         a.update(pid=pid, agora=agora, fica=fica, msg="")
         if fica < 0:
@@ -313,6 +314,9 @@ def main():
           f"{sum(1 for a in linhas if a.get('agora') is None and not a.get('fechado'))} com erro no Bling · "
           f"{sum(1 for a in linhas if a.get('fechado'))} já fechados antes")
     print(f"Unidades que entram no Bling: {sum(a['fica'] - a['agora'] for a in mudar):+g}")
+    dv = [_div_final(a) for a in linhas if not a.get("fechado") and _div_final(a) is not None]
+    print(f"Divergência final do inventário (contagem + achados − Bling da contagem): {sum(dv):+g} un · "
+          f"{sum(1 for x in dv if abs(x) > 5)} produtos com mais de 5")
     _planilha(linhas, ach, fazer)
     if not fazer:
         print("\nSIMULAÇÃO: nada mudou. Para aplicar: venv/bin/python inventario_final.py --fazer")
@@ -322,7 +326,7 @@ def main():
     ok = falha = 0
     for a in mudar:
         base = (f"vale a 1a contagem ({a['c1']:g}, {a['quem1']} {_hm(a['t1'])})" if a["escolha"] == "1ª contagem"
-                else "produto nao tinha contagem" if a["escolha"] == "nunca contado" else f"vale a contagem atual ({a['atual']:g})")
+                else "produto sem contagem no inventario, so soma o achado" if a["escolha"] == "nunca contado" else f"vale a contagem atual ({a['atual']:g})")
         obs = (f"Inventario WMS {datetime.now(BRT).strftime('%d/%m')} (fechamento): {base}"
                + (f" + {a['achado']:g} achados depois" if a["achado"] else "")
                + f"; Bling {a['agora']:g} -> {a['fica']:g} (ja contando o que entrou/saiu depois da contagem).")[:250]
@@ -372,6 +376,11 @@ def _destravar(did):
 def _gravar_wms(a, depois, dia, trava):
     """Inventário passa a somar a contagem que valeu (+ achados), fecha divergência e recontagem, saldo das contagens = Bling novo."""
     agora = int(time.time())
+    if a["escolha"] == "nunca contado":          # sem contagem no inventário: só soma no Bling, não inventa contagem
+        with db_session() as c:
+            c.execute("UPDATE inv_divergencia SET status='substituida', decidido_em=?, valor=?, bling_msg=? WHERE id=?",
+                      (agora, depois, f"Fechamento: +{a['achado']:g} achados somados no Bling: {a['agora']:g} -> {depois:g}", trava))
+        return
     with db_session() as c:
         c.execute("UPDATE inv_divergencia SET status='substituida', decidido_em=?, valor=?, bling_msg=? WHERE id=?",
                   (agora, depois, f"Fechamento do inventário ({a['escolha']}"
@@ -395,6 +404,15 @@ def _gravar_wms(a, depois, dia, trava):
                   (a["c_fim"], depois, f"fechamento: {a['escolha']}", agora, a["kz"], a["kz"]))
 
 
+def _div_final(a):
+    """Divergência do inventário que fica: contagem que valeu (+ achados) − Bling na hora da contagem. Negativo = faltou."""
+    if a["escolha"] == "nunca contado":
+        return a["achado"] or None
+    if (a.get("msg") or "").startswith("ficaria negativo"):
+        return a["e_cur"]
+    return a.get("e_fim")
+
+
 def _planilha(linhas, ach, fazer):
     try:
         from openpyxl import Workbook
@@ -405,7 +423,7 @@ def _planilha(linhas, ach, fazer):
     ws = wb.active
     ws.title = "Fechamento"
     cab = ["SKU", "Produto", "1ª contagem", "Quem/quando", "Bling na 1ª", "Erro 1ª", "Contagem atual", "Erro atual",
-           "Vale", "Achados", "Contagem final", "Bling agora", "Bling fica", "Muda", "Obs"]
+           "Vale", "Achados", "Contagem final", "Bling agora", "Bling fica", "Muda", "Divergência final", "Obs"]
     ws.append(cab)
     for c_ in ws[1]:
         c_.font = Font(name="Arial", bold=True, color="FFFFFF")
@@ -414,11 +432,12 @@ def _planilha(linhas, ach, fazer):
     for a in linhas:
         ws.append([a["sku"], a["nome"], a["c1"], f"{a['quem1']} {_hm(a['t1'])}" if a["t1"] else "", a["bl1"], a["e1"], a["atual"],
                    a["e_cur"], a["escolha"], a["achado"] or None, a["c_fim"], a.get("agora"), a.get("fica"),
-                   (a["fica"] - a["agora"]) if a.get("fica") is not None and a.get("agora") is not None else None, a.get("msg", "")])
+                   (a["fica"] - a["agora"]) if a.get("fica") is not None and a.get("agora") is not None else None,
+                   _div_final(a), a.get("msg", "")])
     for row in ws.iter_rows(min_row=2):
         for c_ in row:
             c_.font = Font(name="Arial", size=10)
-    for col, w in zip("ABCDEFGHIJKLMNO", (16, 46, 11, 22, 11, 9, 12, 9, 15, 9, 12, 11, 11, 9, 40)):
+    for col, w in zip("ABCDEFGHIJKLMNOP", (16, 46, 11, 22, 11, 9, 12, 9, 15, 9, 12, 11, 11, 9, 12, 40)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "C2"
     ws2 = wb.create_sheet("Achados")
