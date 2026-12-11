@@ -2332,7 +2332,10 @@ def _achar_produto(c, termo):
     t = str(termo or "").strip()
     kz = _key(t).lstrip("0")
     achou = {}
+    ki = t.lower().lstrip("0")          # 11/12: chave do inventário (minúsculo, COM traço/parêntese): HU506-1A não achava
     for sql, arg in (("SELECT sku, nome FROM produtos WHERE UPPER(sku)=UPPER(?)", t),
+                     ("SELECT sku, nome FROM inv_scan WHERE LTRIM(LOWER(sku_key),'0')=? AND nome IS NOT NULL ORDER BY id DESC", ki),
+                     ("SELECT sku, nome FROM inv_geral_sku WHERE LTRIM(LOWER(sku_key),'0')=? ORDER BY geral_id DESC", ki),
                      ("SELECT sku_key AS sku, nome FROM mapa_produto_cache WHERE LTRIM(sku_key,'0')=?", kz),
                      ("SELECT sku, nome FROM inv_geral_sku WHERE LTRIM(sku_key,'0')=? ORDER BY geral_id DESC", kz),
                      ("SELECT sku, nome FROM inv_scan WHERE LTRIM(sku_key,'0')=? ORDER BY id DESC", kz)):
@@ -2345,6 +2348,12 @@ def _achar_produto(c, termo):
             pass
         if achou:
             return list(achou.values())
+    if re.fullmatch(r"[A-Za-z0-9().\-]{4,}", t):     # parece SKU e o WMS não conhece: pergunta pro Bling
+        try:
+            _pid, det = _produto(_bling(), t)
+            return [(str(det.get("codigo") or t), det.get("nome") or t)]
+        except Exception:
+            pass
     like = "%" + "%".join(t.lower().split()) + "%"
     for sql in ("SELECT sku, nome FROM produtos WHERE LOWER(nome) LIKE ?",
                 "SELECT sku, nome FROM inv_geral_sku WHERE LOWER(nome) LIKE ?",
