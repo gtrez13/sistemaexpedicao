@@ -2397,12 +2397,15 @@ def acertar(termo, qtd, motivo="", fazer=False):
     uid = f"acerto-{dia}-{_key(sku).lstrip('0')}-{int(qtd)}"
     with db_session() as c:
         g = c.execute("SELECT id FROM inv_geral WHERE status IN ('contando','buscando','procurando') ORDER BY id DESC LIMIT 1").fetchone()
-        tot = c.execute("SELECT COALESCE(SUM(qtd),0) AS t FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(LOWER(sku_key),'0')=?",
-                        (datetime.fromtimestamp(int(c.execute("SELECT criado_em FROM inv_geral WHERE id=?", (g["id"],)).fetchone()["criado_em"]), BRT).strftime("%Y-%m-%d") if g else dia, kz)).fetchone()["t"]
-        delta = qtd - float(tot or 0)
-        if abs(delta) > 1e-6:
-            c.execute("INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, bate, por, em, rodada, sem_etq, uid) VALUES (?,?,?,?,?,?,1,'AJUSTE',?,1,0,?) ON CONFLICT (uid) DO NOTHING",
-                      (dia, sku, kk, nome, delta, qtd, _agora(), uid))
+        # 11/12: o acerto VALE SOZINHO — anula toda contagem do inventário (desde o começo do último inventário geral, aberto ou
+        # não) e grava uma linha com a quantidade. Antes só olhava as bipagens de hoje com o geral fechado e as de dias
+        # anteriores continuavam somando (HU500-D5N(2): acerto 50 + contagem de 07/12 94 = 144).
+        ug = c.execute("SELECT criado_em FROM inv_geral ORDER BY id DESC LIMIT 1").fetchone()
+        desde = datetime.fromtimestamp(int(ug["criado_em"]), BRT).strftime("%Y-%m-%d") if ug and ug["criado_em"] else dia[:8] + "01"
+        desde = min(desde, dia[:8] + "01")
+        c.execute("UPDATE inv_scan SET descartado=1 WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(LOWER(sku_key),'0')=?", (desde, kz))
+        c.execute("INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, bate, por, em, rodada, sem_etq, uid) VALUES (?,?,?,?,?,?,1,'AJUSTE',?,1,0,?) ON CONFLICT (uid) DO NOTHING",
+                  (dia, sku, kk, nome, qtd, qtd, _agora(), f"{uid}-{time.time_ns()}"))
         c.execute("UPDATE inv_scan SET bling=?, bate=1 WHERE dia>=? AND LTRIM(LOWER(sku_key),'0')=? AND COALESCE(descartado,0)=0", (qtd, dia[:4] + "-01-01", kz))
         c.execute("UPDATE inv_divergencia SET status='resolvida', decidido_por='gestor', decidido_em=?, valor=?, bling_msg=? WHERE status='aberta' AND LTRIM(LOWER(sku_key),'0')=?",
                   (_agora(), qtd, f"Acerto manual: Bling {antes:g} -> {qtd:g}. {motivo}"[:400], kz))
