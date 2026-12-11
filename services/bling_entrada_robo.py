@@ -321,6 +321,63 @@ def _clicar(page, sel, nome, numero, timeout=8000):
     page.evaluate("s => document.querySelector(s).click()", sel)
     return f"clique por JS ({info})"
 
+def _ligar_sku(page, card, sku, k, numero, passo=print, max_opcoes=10):
+    """Card "Novo produto" -> produto do SKU do WMS. A busca "Pesquisar produtos no sistema" acha por código E por nome, e a
+    lista só mostra o nome: digitando "105" a 1ª opção era "Combo2 Toner ... Hp 105a" (NF 301 MedicalD, doppler 105, 11/12).
+    Testa uma opção por vez: escolhe, confere no card se ficou "105 - ..." (código exato) e, se não, desfaz e tenta a próxima."""
+    from playwright.sync_api import TimeoutError as PWTimeout
+    rx = re.compile(r"(?<![0-9A-Za-z])" + re.escape(sku) + r"\s*-\s", re.I)
+
+    def abrir_busca():
+        card.locator(".unlink-card").first.evaluate("e => e.click()")
+        b = card.locator("input[id^='produtoConciliacaoSearch']:visible").first
+        b.wait_for(state="visible", timeout=15000)
+        b.click()
+        b.fill("")
+        b.type(sku, delay=60)
+        ops = page.locator("ul.Dropdown:visible li.Dropdown-item")
+        try:
+            ops.first.wait_for(state="visible", timeout=20000)
+        except PWTimeout:
+            raise RoboErro(f"item {k + 1}: o Bling não achou produto com o código {sku} para ligar ao item "
+                           f"(foto: {_foto(page, f'{numero}_conc_item{k + 1}_sku')})")
+        page.wait_for_timeout(1500)                 # a lista se refaz enquanto digita: espera assentar
+        return ops
+
+    def textos(ops):
+        out = []
+        for i in range(min(ops.count(), max_opcoes)):
+            try:
+                out.append(re.sub(r"\s+", " ", ops.nth(i).inner_text(timeout=3000)).strip())
+            except Exception:
+                out.append("")
+        return out
+
+    ops = abrir_busca()
+    nomes = textos(ops)
+    chaves = [(n, nomes[:i].count(n)) for i, n in enumerate(nomes)]     # mesmo nome 2x: a 2ª ocorrência é outra opção
+    tentados = []
+    for t, (nome, ordem) in enumerate(chaves):
+        if t:
+            ops = abrir_busca()
+            agora = textos(ops)
+            idx = [i for i, n in enumerate(agora) if n == nome]
+            if len(idx) <= ordem:
+                continue
+            alvo = ops.nth(idx[ordem])
+        else:
+            alvo = ops.nth(t)
+        alvo.click(timeout=10000)
+        page.wait_for_timeout(2000)
+        if rx.search(card.inner_text(timeout=5000)):
+            if tentados:
+                passo(f"item {k + 1}: '{sku}' não era a 1ª opção da busca do Bling; pulei {len(tentados)}")
+            return nome
+        tentados.append(nome)
+    raise RoboErro(f"item {k + 1}: nenhuma das {len(chaves)} opções que o Bling trouxe buscando '{sku}' ficou com o código {sku} "
+                   f"(tentei: {'; '.join(x[:40] for x in tentados[:5])}) (foto: {_foto(page, f'{numero}_conc_item{k + 1}_sku')})")
+
+
 def _esperar_sefaz(page, passo=print, max_s=300):
     """Notas recebidas: antes de mostrar a lista o Bling busca as notas na SEFAZ ("Buscando notas na SEFAZ, aguarde...
     Notas encontradas: 7"). Com a SEFAZ lenta (NF 301 MedicalD, 11/12) o robô procurava a nota antes de a lista chegar."""
@@ -520,24 +577,7 @@ def conciliar_pedido(numero: str, pc_numero: str, valor: float | None = None, n_
                         if not sku_k:
                             raise RoboErro(f"item {k + 1}: a nota traz um produto que não existe no cadastro do Bling ('Novo produto') e o WMS "
                                            f"não sabe o SKU dele (foto: {_foto(page, f'{numero}_conc_item{k + 1}_novo')})")
-                        card.locator(".unlink-card").first.evaluate("e => e.click()")
-                        busca_p = card.locator("input[id^='produtoConciliacaoSearch']:visible").first
-                        busca_p.wait_for(state="visible", timeout=15000)
-                        busca_p.click()
-                        busca_p.type(sku_k, delay=60)
-                        opc_p = page.locator("ul.Dropdown:visible li.Dropdown-item").first
-                        try:
-                            opc_p.wait_for(state="visible", timeout=20000)
-                        except PWTimeout:
-                            raise RoboErro(f"item {k + 1}: o Bling não achou produto com o código {sku_k} para ligar ao item "
-                                           f"(foto: {_foto(page, f'{numero}_conc_item{k + 1}_sku')})")
-                        nome_opc = opc_p.inner_text(timeout=5000).strip()
-                        opc_p.click(timeout=10000)
-                        page.wait_for_timeout(2000)
-                        txt_card = card.inner_text(timeout=5000)
-                        if f"{sku_k} -" not in txt_card:
-                            raise RoboErro(f"item {k + 1}: escolhi '{nome_opc}' mas o card não ficou com o produto {sku_k} "
-                                           f"(foto: {_foto(page, f'{numero}_conc_item{k + 1}_sku')})")
+                        nome_opc = _ligar_sku(page, card, sku_k, k, numero, passo)
                         passo(f"item {k + 1}: era 'Novo produto', liguei ao {sku_k} ({nome_opc})")
                     card.locator("button", has_text="Pedido de compra").first.click(timeout=15000)
                     painel.wait_for(state="visible", timeout=30000)
