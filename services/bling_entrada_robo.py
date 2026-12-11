@@ -158,7 +158,7 @@ def manifestar_e_importar(numero: str, chave: str = "", valor: float | None = No
                 # aba Notas recebidas
                 page.get_by_text("Notas recebidas", exact=True).first.click(timeout=30000)
                 page.wait_for_timeout(1500)
-                rpa.wait_no_overlay(page, 60000)
+                rpa.wait_no_overlay(page, 60000); _esperar_sefaz(page, passo)
                 # situação: Todas (a nota pode já ter sido manifestada e sair de "Com pendência")
                 filtro = page.locator("select:has(option[value='comPend'])").first
                 try:
@@ -169,16 +169,17 @@ def manifestar_e_importar(numero: str, chave: str = "", valor: float | None = No
                     pass
                 # 27/11: o Bling passou a pedir "Selecione uma loja no filtro para iniciarmos" antes de listar
                 _escolher_loja(page, passo)
+                _esperar_sefaz(page, passo)
                 # 27/11: NUNCA a busca global do menu (digitava 18400 lá e procurava módulos): só o campo da lista
                 busca = _campo_busca(page, numero)
                 busca.fill(numero, timeout=20000)
                 busca.press("Enter")
                 page.wait_for_timeout(2500)
-                rpa.wait_no_overlay(page, 60000)
+                rpa.wait_no_overlay(page, 60000); _esperar_sefaz(page, passo)
                 if "Selecione uma loja" in (page.inner_text("body") or ""):
                     _escolher_loja(page, passo, forcar=True)
                     busca = _campo_busca(page, numero); busca.fill(numero, timeout=20000); busca.press("Enter")
-                    page.wait_for_timeout(2500); rpa.wait_no_overlay(page, 60000)
+                    page.wait_for_timeout(2500); rpa.wait_no_overlay(page, 60000); _esperar_sefaz(page, passo)
 
                 def _achar_linha():
                     """Linha da nota: número comparado só por dígitos sem zeros à esquerda ("000384", "384", "0.384" = 384);
@@ -208,6 +209,7 @@ def manifestar_e_importar(numero: str, chave: str = "", valor: float | None = No
                         rpa.wait_no_overlay(page, 60000)
                     except Exception:
                         pass
+                    _esperar_sefaz(page, passo)
                     alvo = _achar_linha()
                 if alvo is None:
                     raise RoboErro(f"não achei a NF {numero} em Notas recebidas (foto: {_foto(page, f'{numero}_nao_achou')})")
@@ -318,6 +320,27 @@ def _clicar(page, sel, nome, numero, timeout=8000):
         raise RoboErro(f"o botão {nome} está desabilitado no Bling ({info}) (foto: {_foto(page, f'{numero}_{nome}')})")
     page.evaluate("s => document.querySelector(s).click()", sel)
     return f"clique por JS ({info})"
+
+def _esperar_sefaz(page, passo=print, max_s=300):
+    """Notas recebidas: antes de mostrar a lista o Bling busca as notas na SEFAZ ("Buscando notas na SEFAZ, aguarde...
+    Notas encontradas: 7"). Com a SEFAZ lenta (NF 301 MedicalD, 11/12) o robô procurava a nota antes de a lista chegar."""
+    t0, avisou = time.time(), False
+    while time.time() - t0 < max_s:
+        try:
+            corpo = page.inner_text("body", timeout=5000) or ""
+        except Exception:
+            corpo = ""
+        if not re.search(r"buscando notas", corpo, re.I):
+            if avisou:
+                passo(f"SEFAZ respondeu em {int(time.time() - t0)} s")
+            return
+        if not avisou:
+            passo("Bling buscando as notas na SEFAZ: esperando a lista")
+            avisou = True
+        page.wait_for_timeout(2000)
+    raise RoboErro(f"o Bling ficou {max_s // 60} min buscando as notas na SEFAZ e a lista não chegou (SEFAZ lenta) "
+                   f"(foto: {_foto(page, 'sefaz_lenta')})")
+
 
 def _escolher_loja(page, passo=print, forcar=False):
     """Notas recebidas (Bling 27/11): a lista só aparece depois de escolher uma loja/unidade no filtro ("Selecione uma loja
