@@ -2389,23 +2389,26 @@ def acertar(termo, qtd, motivo="", fazer=False):
             return False
         depois = NA._saldo_no_deposito(bs, pid, dep)
         print(f"Bling: {antes:g} -> {depois:g}")
-    kz = _key(sku).lstrip("0")
+    # 11/12: a chave do inventário (tarefas_routes) é o SKU minúsculo COM traço/parêntese ("hu500-d5n(4)"); _key daqui tira tudo
+    # ("HU500D5N4") e o acerto de SKU com traço só mexia no Bling, não achava contagem/divergência/recontagem.
+    kk = str(sku).strip()[:64].lower()
+    kz = kk.lstrip("0")
     dia = datetime.now(BRT).strftime("%Y-%m-%d")
-    uid = f"acerto-{dia}-{kz}-{int(qtd)}"
+    uid = f"acerto-{dia}-{_key(sku).lstrip('0')}-{int(qtd)}"
     with db_session() as c:
         g = c.execute("SELECT id FROM inv_geral WHERE status IN ('contando','buscando','procurando') ORDER BY id DESC LIMIT 1").fetchone()
-        tot = c.execute("SELECT COALESCE(SUM(qtd),0) AS t FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?",
+        tot = c.execute("SELECT COALESCE(SUM(qtd),0) AS t FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(LOWER(sku_key),'0')=?",
                         (datetime.fromtimestamp(int(c.execute("SELECT criado_em FROM inv_geral WHERE id=?", (g["id"],)).fetchone()["criado_em"]), BRT).strftime("%Y-%m-%d") if g else dia, kz)).fetchone()["t"]
         delta = qtd - float(tot or 0)
         if abs(delta) > 1e-6:
             c.execute("INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, bling, bate, por, em, rodada, sem_etq, uid) VALUES (?,?,?,?,?,?,1,'AJUSTE',?,1,0,?) ON CONFLICT (uid) DO NOTHING",
-                      (dia, sku, _key(sku), nome, delta, qtd, _agora(), uid))
-        c.execute("UPDATE inv_scan SET bling=?, bate=1 WHERE dia>=? AND LTRIM(sku_key,'0')=? AND COALESCE(descartado,0)=0", (qtd, dia[:4] + "-01-01", kz))
+                      (dia, sku, kk, nome, delta, qtd, _agora(), uid))
+        c.execute("UPDATE inv_scan SET bling=?, bate=1 WHERE dia>=? AND LTRIM(LOWER(sku_key),'0')=? AND COALESCE(descartado,0)=0", (qtd, dia[:4] + "-01-01", kz))
         c.execute("UPDATE inv_divergencia SET status='resolvida', decidido_por='gestor', decidido_em=?, valor=?, bling_msg=? WHERE status='aberta' AND LTRIM(LOWER(sku_key),'0')=?",
                   (_agora(), qtd, f"Acerto manual: Bling {antes:g} -> {qtd:g}. {motivo}"[:400], kz))
         c.execute("UPDATE inv_recontar SET status='cancelada', terminou_em=? WHERE status IN ('pendente','recontando') AND LTRIM(LOWER(sku_key),'0')=?", (_agora(), kz))
         if g:
-            c.execute("UPDATE inv_geral_sku SET status='ok', contado=?, bling=?, msg=?, em=? WHERE geral_id=? AND LTRIM(sku_key,'0')=?",
+            c.execute("UPDATE inv_geral_sku SET status='ok', contado=?, bling=?, msg=?, em=? WHERE geral_id=? AND LTRIM(LOWER(sku_key),'0')=?",
                       (qtd, qtd, f"acerto manual: {antes:g} -> {qtd:g}", _agora(), g["id"], kz))
     print(f"WMS: contagem ajustada pra {qtd:g}, divergência/recontagem fechadas.")
     return True

@@ -2674,7 +2674,10 @@ def registrar(bp):
                       "locais": loc(r["sku_key"]), "estado": "recontando" if r["status"] == "recontando" else "livre",
                       "por": r["por"], "quando": r["comecou_em"], "recont_id": r["id"], "_ord": abs(dif) if dif is not None else 0}
                 if gestor:
-                    it.update({"dif": dif, "antes": r["antes"], "depois": r["depois"], "motivo": r["motivo"]})
+                    u = c.execute("SELECT COALESCE(SUM(qtd),0) AS t, MAX(bling) AS b FROM inv_scan WHERE LTRIM(sku_key,'0')=? AND COALESCE(descartado,0)=0 "
+                                  "AND dia>=?", (kz, _ini(c))).fetchone()
+                    it.update({"dif": dif, "antes": r["antes"], "depois": r["depois"], "motivo": r["motivo"],
+                               "contado": float(u["t"] or 0) if u else None, "bling": (float(u["b"]) if u and u["b"] is not None else None)})
                 itens.append(it)
             # recontagens feitas que fizeram a divergência fechar (bateu): aparecem no fim como resolvidas
             for kz, r in rec.items():
