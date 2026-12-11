@@ -2749,8 +2749,13 @@ def registrar(bp):
             t = c.execute("SELECT COALESCE(SUM(qtd),0) AS t, COUNT(*) AS n FROM inv_scan WHERE dia>=? AND COALESCE(descartado,0)=0 AND LTRIM(sku_key,'0')=?",
                           (_ini(c), kz)).fetchone()
             depois = float(t["t"] or 0)
+            zerar = bool((request.get_json(silent=True) or {}).get("zerar"))
+            if int(t["n"] or 0) == 0 and float(r["antes"] or 0) > 0 and not zerar:
+                # 11/12: recontagem terminada sem bipar NADA zerou 921 estetoscópios (07/12). Agora pergunta antes.
+                return jsonify({"error": "Você não bipou nada desse produto. Procurou em todos os lugares? "
+                                         "Se não achou nenhum mesmo, confirme que é ZERO.", "vazia": True}), 409
             if int(t["n"] or 0) == 0:
-                # recontou e não achou nada: registra o zero pra conferência acontecer
+                # recontou e não achou nada (confirmado): registra o zero pra conferência acontecer
                 _ins(c, "INSERT INTO inv_scan (dia, sku, sku_key, nome, qtd, por, em, rodada, sem_etq, uid) VALUES (?,?,?,?,0,?,?,1,0,?)",
                      (_hoje(), r["sku"], r["sku_key"], r["nome"], eu, agora, f"recont-{rid}-zero"))
             c.execute("UPDATE inv_recontar SET status='feita', terminou_em=?, depois=? WHERE id=?", (agora, depois, rid))

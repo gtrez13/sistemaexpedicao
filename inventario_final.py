@@ -6,6 +6,7 @@ mais perto — "se a primeira der mais perto joga a primeira, se a segunda der m
     venv/bin/python inventario_final.py --fazer    # aplica: balanço no Bling com justificativa + WMS fica batendo
     venv/bin/python inventario_final.py --sku X    # só um produto (com ou sem --fazer)
     venv/bin/python inventario_final.py --achados arquivo.txt   # lista de achados (termo ; qtd), termo = nome ou SKU
+    venv/bin/python inventario_final.py --recontar [--min 5] [--fazer]   # manda pra recontagem quem ficou com divergência > min
 
 Conta de cada produto (tudo no depósito Local):
   1ª contagem  = o que foi bipado antes da 1ª recontagem          erro1 = 1ª − Bling na hora da 1ª contagem
@@ -235,6 +236,52 @@ def decidir(a, achado):
     return a
 
 
+def pedir_recontagem(minimo, fazer):
+    """3ª contagem (11/12): quem ficou com divergência acima de `minimo` depois do fechamento vai pra lista de recontagem."""
+    d0 = int(datetime.strptime(DESDE_PADRAO, "%Y-%m-%d").replace(tzinfo=BRT).timestamp())
+    with db_session() as c:
+        g = c.execute("SELECT MIN(criado_em) AS t FROM inv_geral WHERE criado_em >= ?", (d0,)).fetchone()
+        ini_ts = int(g["t"]) if g and g["t"] else d0
+        ach = resolver_achados(c, ACHADOS)
+    soma = {}
+    for x in ach:
+        if x["sku"]:
+            soma[_kz(x["sku"])] = soma.get(_kz(x["sku"]), 0.0) + x["qtd"]
+    skus = list(SKUS) + [x["sku"] for x in ach if x["sku"] and _kz(x["sku"]) not in {_kz(s) for s in SKUS}]
+    alvos, fech = [], 0
+    for sku in skus:
+        with db_session() as c:
+            a = analisar(c, sku, ini_ts)
+            ja = c.execute("SELECT 1 FROM inv_recontar WHERE LTRIM(sku_key,'0')=? AND status IN ('pendente','recontando')",
+                           (str(sku).strip()[:64].lower().lstrip("0"),)).fetchone()
+        if a["fechado"] and a["fechado"]["status"] != "fechando":
+            fech += 1
+            div, como = a["e_cur"], "fechado"              # depois do fechamento o erro aplicado já é o final (achados dentro)
+        else:
+            if a["nunca"]:
+                continue
+            decidir(a, soma.get(_kz(sku), 0.0))
+            div, como = a["e_fim"], "simulado"
+        if div is not None and abs(div) > minimo:
+            alvos.append((sku, a["nome"], div, como, bool(ja)))
+    alvos.sort(key=lambda x: x[2])
+    print(f"{len(alvos)} produtos com divergência acima de {minimo:g} ({fech} dos {len(skus)} já passaram pelo fechamento):\n")
+    for sku, nome, div, como, ja in alvos:
+        print(f"  {sku:<16} {nome[:50]:<50} {div:>+7g}  {'(já está na lista)' if ja else ''}")
+    if not fazer:
+        print("\nSIMULAÇÃO: nada mudou. Para mandar pra recontagem: venv/bin/python inventario_final.py --recontar --fazer")
+        return
+    agora, n = int(time.time()), 0
+    with db_session() as c:
+        for sku, nome, div, como, ja in alvos:
+            if ja:
+                continue
+            c.execute("INSERT INTO inv_recontar (sku, sku_key, nome, status, motivo, pedido_por, pedido_em) VALUES (?,?,?,?,?,?,?)",
+                      (sku, str(sku).strip()[:64].lower(), nome, "pendente", f"3a contagem: divergencia {div:+g} no fechamento", "FECHAMENTO", agora))
+            n += 1
+    print(f"\nNa lista de recontagem: {n} novos ({sum(1 for x in alvos if x[4])} já estavam).")
+
+
 # ───────────────────────── principal ─────────────────────────
 def main():
     fazer = "--fazer" in sys.argv
@@ -453,4 +500,7 @@ def _planilha(linhas, ach, fazer):
 
 
 if __name__ == "__main__":
-    main()
+    if "--recontar" in sys.argv:
+        pedir_recontagem(float(sys.argv[sys.argv.index("--min") + 1]) if "--min" in sys.argv else 5.0, "--fazer" in sys.argv)
+    else:
+        main()
