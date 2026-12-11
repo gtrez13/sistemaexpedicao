@@ -662,8 +662,21 @@ def _pacote_k(it, x, exige_nome=True):
     return k
 
 
+# 11/12: número ANTES do pacote ("10 POUCHES POR CAIXA", "20/CX", "4 UN/POUCH") e "CAIXA COM 10"
+_RX_PACOTE2 = re.compile(r"(?:^|[^A-Z0-9.,])(\d{1,4})\s*(?:[A-ZÀ-Ú]{1,12}\.?)?\s*(?:POR|/|P/|EM CADA|CADA)\s*"
+                         r"(?:CAIXA|CX|PACOTE|PCTE|PCT|FARDO|FD|DISPLAY|EMBALAGEM|EMB|POUCH|SACHE|ENVELOPE|BLISTER|KIT)(?![A-Z])", re.I)
+_RX_PACOTE3 = re.compile(r"(?:CAIXA|CX|PACOTE|PCT|FARDO|FD|DISPLAY|EMBALAGEM|KIT)\s+(?:COM|C/)\s*(\d{1,4})(?![0-9])", re.I)
+
+
 def _ks(it):
-    return {int(m.group(1)) for m in _RX_PACOTE.finditer(str(it.get("descricao") or ""))}
+    """Tamanhos de pacote escritos na descrição. Com dois (4 UN/POUCH + 10 POUCHES POR CAIXA) vale também o produto (40):
+    quem decide qual é o certo é o preço do pedido (_pacote_k)."""
+    d = str(it.get("descricao") or "")
+    ks = {int(m.group(1)) for rx in (_RX_PACOTE, _RX_PACOTE2, _RX_PACOTE3) for m in rx.finditer(d)}
+    ks -= {0, 1}
+    if 2 <= len(ks) <= 4:
+        ks |= {a * b for a in ks for b in ks if a != b and a * b <= 10000}
+    return ks
 
 
 def _nota_nome(it, x, k=None):
