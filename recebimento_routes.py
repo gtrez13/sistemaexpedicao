@@ -366,6 +366,86 @@ def _atualizar_em_segundo_plano(cnpj):
     threading.Thread(target=rodar, daemon=True).start()
 
 
+SITUACAO_PC = {0: "em aberto", 1: "atendido", 2: "cancelado", 3: "em andamento"}
+
+
+def _pc_avulso(pid, fresco: bool = False):
+    """11/12 (AREDES x pedido 3327): pedido vinculado pelo NÚMERO que não vem na lista do fornecedor (cadastrado no Bling com outro
+    contato/CNPJ, ou em outra situação). Busca direto pelo id e guarda como os outros (memória + banco, 6 h)."""
+    chave = f"pc:{pid}"
+    ent = None if fresco else (_pc_cache.get(chave) or _pc_do_banco(chave))
+    if ent and time.time() - float(ent[0]) < 6 * 3600:
+        return ent[1]
+    b = _bling()
+    if not b:
+        return ent[1] if ent else None
+    try:
+        _ritmo()
+        det = (b._get_json(f"/pedidos/compras/{pid}") or {}).get("data") or {}
+    except Exception as e:
+        print(f"⚠️ recebimento: pedido {pid} do Bling: {e}", flush=True)
+        return ent[1] if ent else None
+    if not det.get("id"):
+        return None
+    f = _pc_formatar(det, det)
+    f["avulso"] = True
+    f["fornecedor_nome"] = (det.get("fornecedor") or {}).get("nome") or ""
+    _pc_guardar(chave, f)
+    return f
+
+
+def _achar_pc_numero(numero, cnpj):
+    """Id do pedido de compra pelo NÚMERO: primeiro na lista do fornecedor, depois no Bling inteiro."""
+    n = str(numero or "").strip().lstrip("#").strip()
+    if not n:
+        return None
+    for pc in pedidos_compra_do_fornecedor(cnpj):
+        if str(pc.get("numero")) == n:
+            return pc["id"]
+    b = _bling()
+    if not b:
+        return None
+    try:
+        _ritmo()
+        d = b._get_json("/pedidos/compras", {"numero": n, "limite": 100}).get("data") or []
+        hit = [p for p in d if str(p.get("numero")) == n]
+        if hit:
+            return hit[0]["id"]
+        if not n.isdigit():
+            return None
+        alvo = int(n)
+
+        def proxima(pag, d):
+            """Pula pra página onde o número deve estar, pelo que viu nesta (a lista vem em ordem de número, 100 por página)."""
+            nums = [int(p["numero"]) for p in d if str(p.get("numero") or "").isdigit()]
+            if not nums:
+                return pag - 1
+            desc = len(nums) > 1 and nums[0] > nums[-1]
+            lo, hi = min(nums), max(nums)
+            if lo <= alvo <= hi:
+                return None                     # está no meio desta página e não veio: não existe (excluído)
+            passo = max(1, ((alvo - hi) if alvo > hi else (lo - alvo)) // 100 + (0 if alvo > hi else 1) if not desc else
+                        ((lo - alvo) if alvo < lo else (alvo - hi)) // 100 + (0 if alvo < lo else 1))
+            frente = (alvo > hi) != desc
+            return pag + passo if frente else pag - passo
+
+        pag = proxima(1, d) if d else max(1, (alvo + 99) // 100)    # d = página 1 quando o Bling ignora o filtro 'numero'
+        vistos = {1} if d else set()
+        for _ in range(12):
+            if pag is None or pag < 1 or pag in vistos:
+                break
+            vistos.add(pag)
+            _ritmo()
+            d = b._get_json("/pedidos/compras", {"limite": 100, "pagina": pag}).get("data") or []
+            hit = [p for p in d if str(p.get("numero")) == n]
+            if hit:
+                return hit[0]["id"]
+            pag = proxima(pag, d)
+    except Exception as e:
+        print(f"⚠️ recebimento: busca do pedido {n} no Bling: {e}", flush=True)
+    return None
+
+
 def pedidos_compra_do_fornecedor(cnpj: str, fresco: bool = False) -> list:
     """Pedidos de compra abertos/em andamento do fornecedor (Bling), com itens.
     Rápido: até 2 min usa o que já tem; até 6 h usa o que tem e atualiza em segundo plano; fresco=True vai ao Bling na hora."""
@@ -521,6 +601,15 @@ def _nota_dict(c, nid: int, com_pc: bool = True) -> dict | None:
         pcs = pedidos_compra_do_fornecedor(r["fornecedor_cnpj"])
         d["pedidos_compra"] = [{k: v for k, v in pc.items() if k != "itens"} | {"n_itens": len(pc["itens"])} for pc in pcs]
         d["pedido_compra"] = next((pc for pc in pcs if pc["id"] == r["pedido_compra_id"]), None)
+        if not d["pedido_compra"] and r["pedido_compra_id"]:
+            pa = _pc_avulso(r["pedido_compra_id"])
+            if pa:
+                d["pedido_compra"] = pa
+                d["pedidos_compra"].append({k: v for k, v in pa.items() if k != "itens"} | {"n_itens": len(pa["itens"])})
+                sit = SITUACAO_PC.get(int(pa.get("situacao") or 0) if str(pa.get("situacao") or "0").isdigit() else -1, "")
+                d["pedido_avulso_aviso"] = (f"Vinculado pelo número: no Bling o pedido {pa.get('numero')} está "
+                                            f"{'com o fornecedor ' + pa['fornecedor_nome'] if pa.get('fornecedor_nome') else 'em outro contato'}"
+                                            + (f" e {sit}" if sit and sit not in ('em aberto', 'em andamento') else "") + ". Confira se é ele mesmo.")
         try:
             _, sug = sugestoes_pedido(d, pcs)
             d["sugestoes_pc"] = [{k: v for k, v in x.items() if not k.startswith("_")} for x in sug[:6]]
@@ -1263,9 +1352,11 @@ def detalhe(nid):
     garantir_tabelas()
     if request.args.get("fresco"):
         with db_session() as c:
-            r0 = c.execute("SELECT fornecedor_cnpj FROM receb_notas WHERE id=?", (nid,)).fetchone()
+            r0 = c.execute("SELECT fornecedor_cnpj, pedido_compra_id FROM receb_notas WHERE id=?", (nid,)).fetchone()
         if r0:
             pedidos_compra_do_fornecedor(r0["fornecedor_cnpj"], fresco=True)
+            if r0["pedido_compra_id"] and not any(str(p["id"]) == str(r0["pedido_compra_id"]) for p in pedidos_compra_do_fornecedor(r0["fornecedor_cnpj"])):
+                _pc_avulso(r0["pedido_compra_id"], fresco=True)
     with db_session() as c:
         d = _nota_dict(c, nid)
         if not d:
@@ -1298,18 +1389,25 @@ def detalhe(nid):
 @recebimento_routes.post("/recebimento/notas/<int:nid>/pedido")
 @login_required
 def vincular_pedido(nid):
-    pid = (request.get_json(silent=True) or {}).get("pedido_id")
+    corpo = request.get_json(silent=True) or {}
+    pid, numero = corpo.get("pedido_id"), str(corpo.get("numero") or "").strip()
     garantir_tabelas()
     with db_session() as c:
         r = c.execute("SELECT fornecedor_cnpj FROM receb_notas WHERE id=?", (nid,)).fetchone()
         if not r:
             return jsonify({"error": "Nota não encontrada."}), 404
+        if numero and not pid:       # 11/12: vincular digitando o número (pedido fora da lista do fornecedor)
+            pid = _achar_pc_numero(numero, r["fornecedor_cnpj"])
+            if not pid:
+                return jsonify({"error": f"Não achei o pedido de compra {numero} no Bling."}), 404
         if pid:
             pc = next((p for p in pedidos_compra_do_fornecedor(r["fornecedor_cnpj"]) if str(p["id"]) == str(pid)), None)
+            if not pc and numero:
+                pc = _pc_avulso(pid, fresco=True)
             if not pc:
                 return jsonify({"error": "Pedido de compra não é desse fornecedor."}), 400
             c.execute("UPDATE receb_notas SET pedido_compra_id=?, pedido_compra_numero=?, vinculo_por=?, atualizado_em=? WHERE id=?",
-                      (pc["id"], str(pc["numero"]), "manual:" + _quem(), _agora(), nid))
+                      (pc["id"], str(pc["numero"]), ("numero:" if pc.get("avulso") else "manual:") + _quem(), _agora(), nid))
             d0 = _nota_dict(c, nid, com_pc=False)
             r0 = _parear(d0["itens"], pc)
             _aprender_skus(c, d0, {"_pc": pc, "_r": {"pares": {i: v for i, v in r0["pares"].items()
@@ -2060,9 +2158,11 @@ def editar_item(nid, iid):
 def fechar(nid):
     garantir_tabelas()
     with db_session() as c:
-        r0 = c.execute("SELECT fornecedor_cnpj FROM receb_notas WHERE id=?", (nid,)).fetchone()
+        r0 = c.execute("SELECT fornecedor_cnpj, pedido_compra_id FROM receb_notas WHERE id=?", (nid,)).fetchone()
     if r0:
         pedidos_compra_do_fornecedor(r0["fornecedor_cnpj"], fresco=True)   # decide com o pedido como está AGORA no Bling
+        if r0["pedido_compra_id"] and not any(str(p["id"]) == str(r0["pedido_compra_id"]) for p in pedidos_compra_do_fornecedor(r0["fornecedor_cnpj"])):
+            _pc_avulso(r0["pedido_compra_id"], fresco=True)
     with db_session() as c:
         d = _nota_dict(c, nid)
         if not d:
