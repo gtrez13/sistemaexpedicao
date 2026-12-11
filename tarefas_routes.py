@@ -46,6 +46,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import logging
 import queue as _queue
 import threading
@@ -2658,6 +2659,22 @@ def registrar(bp):
                 if gestor:
                     it.update({"contado": d["contado"], "bling": d["bling"], "separados": d["separados"], "dif": dif,
                                "antes": r["antes"] if r else None, "depois": r["depois"] if r else None})
+                itens.append(it)
+            # 11/12: recontagem PEDIDA sem divergência aberta (3ª contagem do fechamento, pedido manual): aparece igual na lista
+            for kz, r in rec.items():
+                if kz in vistos or r["status"] not in ("pendente", "recontando"):
+                    continue
+                vistos.add(kz)
+                m = re.search(r"(-?\+?\d+(?:[.,]\d+)?)\s*(?:no fechamento|$)", str(r["motivo"] or ""))
+                try:
+                    dif = float(m.group(1).replace(",", ".")) if m else None
+                except ValueError:
+                    dif = None
+                it = {"div_id": None, "sku": r["sku"], "nome": r["nome"] or _nome_sku(c, r["sku"], r["sku_key"]), "sem_cadastro": False,
+                      "locais": loc(r["sku_key"]), "estado": "recontando" if r["status"] == "recontando" else "livre",
+                      "por": r["por"], "quando": r["comecou_em"], "recont_id": r["id"], "_ord": abs(dif) if dif is not None else 0}
+                if gestor:
+                    it.update({"dif": dif, "antes": r["antes"], "depois": r["depois"], "motivo": r["motivo"]})
                 itens.append(it)
             # recontagens feitas que fizeram a divergência fechar (bateu): aparecem no fim como resolvidas
             for kz, r in rec.items():
