@@ -7,6 +7,7 @@ mais perto — "se a primeira der mais perto joga a primeira, se a segunda der m
     venv/bin/python inventario_final.py --sku X    # só um produto (com ou sem --fazer)
     venv/bin/python inventario_final.py --achados arquivo.txt   # lista de achados (termo ; qtd), termo = nome ou SKU
     venv/bin/python inventario_final.py --recontar [--min 5] [--fazer]   # manda pra recontagem quem ficou com divergência > min
+    venv/bin/python inventario_final.py --aplicar-recontagem [--fazer]   # joga no Bling a recontagem de HOJE de quem ficou divergente
 
 Conta de cada produto (tudo no depósito Local):
   1ª contagem  = o que foi bipado antes da 1ª recontagem          erro1 = 1ª − Bling na hora da 1ª contagem
@@ -234,6 +235,87 @@ def decidir(a, achado):
         a.update(escolha="contagem atual", c_fim=a["atual"] + achado, e_fim=a["e_cur"] + achado)
     a["achado"] = achado
     return a
+
+
+def aplicar_recontagem(fazer, so=None):
+    """11/12: joga pro Bling o resultado da recontagem de HOJE de cada produto que ficou com divergência aberta.
+    Bling novo = Bling agora + (contado − Bling na hora da contagem): o que vendeu depois da contagem continua contando.
+    Quem já foi acertado/tirado à mão hoje não tem divergência aberta e fica de fora sozinho."""
+    import naoachado_routes as NA
+    from services.bling_service import BlingService
+    hoje = datetime.now(BRT).replace(hour=0, minute=0, second=0, microsecond=0)
+    with db_session() as c:
+        recs = c.execute("""SELECT r.id, r.sku, r.sku_key, r.nome, r.terminou_em, r.por FROM inv_recontar r
+                             WHERE r.status='feita' AND COALESCE(r.terminou_em,0)>=? ORDER BY r.terminou_em""", (int(hoje.timestamp()),)).fetchall()
+        pend = c.execute("SELECT COUNT(*) AS n FROM inv_recontar WHERE status IN ('pendente','recontando')").fetchone()["n"]
+    vistos, alvos, bateu = set(), [], 0
+    for r in recs:
+        kz = str(r["sku_key"] or r["sku"]).strip().lower().lstrip("0")
+        if kz in vistos or (so and kz != str(so).strip().lower().lstrip("0")):
+            continue
+        vistos.add(kz)
+        with db_session() as c:
+            d = c.execute("""SELECT id, contado, bling FROM inv_divergencia WHERE LTRIM(LOWER(sku_key),'0')=? AND status='aberta'
+                              ORDER BY id DESC LIMIT 1""", (kz,)).fetchone()
+        if not d:
+            bateu += 1
+            continue
+        alvos.append({"sku": r["sku"], "kz": kz, "nome": r["nome"] or "", "por": r["por"] or "", "quando": r["terminou_em"],
+                      "div": int(d["id"]), "contado": float(d["contado"] or 0), "bl_cont": float(d["bling"] or 0)})
+    print(f"Recontagens terminadas hoje: {len(vistos)} · batem com o Bling (nada a fazer): {bateu} · com diferença: {len(alvos)} · "
+          f"ainda na lista sem recontar: {pend}\n")
+    bs = BlingService()
+    dep = NA._deposito()
+    print(f"{'SKU':<16} {'PRODUTO':<40} {'CONTADO':>8} {'BL.CONT':>8} {'DIF':>7} {'BLING':>7} -> {'FICA':>7}")
+    mudar = []
+    for a in alvos:
+        try:
+            a["pid"] = NA._produto_id(bs, a["sku"])
+            a["agora"] = float(NA._saldo_no_deposito(bs, a["pid"], dep) or 0)
+        except Exception as e:
+            print(f"{a['sku']:<16} {a['nome'][:40]:<40}  ERRO no Bling: {str(e)[:60]}")
+            continue
+        a["dif"] = a["contado"] - a["bl_cont"]
+        a["fica"] = round(a["agora"] + a["dif"], 4)
+        msg = ""
+        if a["fica"] < 0:
+            msg = "ficaria negativo: não mexo, reconte"
+        elif abs(a["fica"] - a["agora"]) < 0.5:
+            msg = "sem mudança"
+        else:
+            mudar.append(a)
+        print(f"{a['sku']:<16} {a['nome'][:40]:<40} {a['contado']:>8g} {a['bl_cont']:>8g} {a['dif']:>+7g} {a['agora']:>7g} -> {a['fica']:>7g}  {msg}", flush=True)
+        time.sleep(0.2)
+    print(f"\n{len(mudar)} mudam no Bling · saldo das mudanças: {sum(a['fica'] - a['agora'] for a in mudar):+g} un")
+    if not fazer:
+        print("SIMULAÇÃO: nada mudou. Para aplicar: venv/bin/python inventario_final.py --aplicar-recontagem --fazer")
+        return
+    ok = falha = 0
+    for a in mudar:
+        agora_ts = int(time.time())
+        with db_session() as c:     # trava: se cair no meio, rodar de novo não aplica 2x (a divergência já não está 'aberta')
+            n = c.execute("UPDATE inv_divergencia SET status='fechando', decidido_por='RECONTAGEM', decidido_em=? WHERE id=? AND status='aberta'",
+                          (agora_ts, a["div"]))
+        obs = (f"Inventario WMS {datetime.now(BRT).strftime('%d/%m')} (3a contagem): contado {a['contado']:g}, Bling {a['bl_cont']:g} na contagem "
+               f"({a['dif']:+g}); Bling {a['agora']:g} -> {a['fica']:g} (ja contando o que entrou/saiu depois da contagem).")[:250]
+        w = NA._bling_req(bs._post, "/estoques", json={"produto": {"id": a["pid"]}, "deposito": {"id": int(dep)},
+                                                       "operacao": "B", "quantidade": a["fica"], "observacoes": obs})
+        if w.status_code not in (200, 201):
+            with db_session() as c:
+                c.execute("UPDATE inv_divergencia SET status='aberta', decidido_por=NULL, decidido_em=NULL WHERE id=? AND status='fechando'", (a["div"],))
+            falha += 1
+            print(f"  [ERRO ] {a['sku']:<16} Bling recusou: HTTP {w.status_code} {w.text[:120]}")
+            continue
+        depois = float(NA._saldo_no_deposito(bs, a["pid"], dep) or 0)
+        with db_session() as c:
+            c.execute("UPDATE inv_divergencia SET status='substituida', valor=?, bling_msg=? WHERE id=?",
+                      (depois, f"3a contagem ({a['dif']:+g}): Bling {a['agora']:g} -> {depois:g}", a["div"]))
+            c.execute("UPDATE inv_scan SET bling=?, bate=1 WHERE LTRIM(LOWER(sku_key),'0')=? AND COALESCE(descartado,0)=0 AND dia=?",
+                      (depois, a["kz"], datetime.now(BRT).strftime("%Y-%m-%d")))
+        ok += 1
+        print(f"  [FEITO] {a['sku']:<16} {a['nome'][:40]:<40} Bling {a['agora']:g} -> {depois:g}", flush=True)
+        time.sleep(0.3)
+    print(f"\nFeitos: {ok} · recusados: {falha}")
 
 
 def pedir_recontagem(minimo, fazer):
@@ -500,7 +582,9 @@ def _planilha(linhas, ach, fazer):
 
 
 if __name__ == "__main__":
-    if "--recontar" in sys.argv:
+    if "--aplicar-recontagem" in sys.argv:
+        aplicar_recontagem("--fazer" in sys.argv, sys.argv[sys.argv.index("--sku") + 1] if "--sku" in sys.argv else None)
+    elif "--recontar" in sys.argv:
         pedir_recontagem(float(sys.argv[sys.argv.index("--min") + 1]) if "--min" in sys.argv else 5.0, "--fazer" in sys.argv)
     else:
         main()
