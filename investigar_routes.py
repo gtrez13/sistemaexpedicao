@@ -402,7 +402,7 @@ def _lancamentos_bling(pid, deposito, desde, bruto=False):
     out = []
     with sync_playwright() as pw:
         b = pw.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
-        ctx = b.new_context(storage_state=est if os.path.exists(est) else None, user_agent=UA, locale="pt-BR", viewport={"width": 1400, "height": 900})
+        ctx = b.new_context(bypass_csp=True, storage_state=est if os.path.exists(est) else None, user_agent=UA, locale="pt-BR", viewport={"width": 1400, "height": 900})
         page = ctx.new_page()
         # Biel 04/12 (sonda): a própria tela do Bling chama /estoques/list/lancamentos e recebe 200; o nosso fetch recebia
         # 404 RESOURCE_NOT_FOUND (faltava algum cabeçalho da tela). Agora: deixa a TELA fazer a 1ª chamada, copia os

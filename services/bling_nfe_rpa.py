@@ -1046,7 +1046,7 @@ class BlingRPA:
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=self.headless, args=["--start-maximized"])
-            context = browser.new_context(
+            context = browser.new_context(bypass_csp=True,
                 storage_state="bling_state.json",
                 viewport={"width": 1366, "height": 900},
                 accept_downloads=True,
@@ -1109,7 +1109,7 @@ class BlingRPA:
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=self.headless, args=["--start-maximized"])
-            context = browser.new_context(
+            context = browser.new_context(bypass_csp=True,
                 storage_state="bling_state.json",
                 viewport={"width": 1366, "height": 900},
                 accept_downloads=True,
@@ -1212,7 +1212,7 @@ class BlingRPA:
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=False, args=["--start-maximized"])
-            context = browser.new_context(
+            context = browser.new_context(bypass_csp=True,
                 storage_state="bling_state.json",
                 viewport={"width": 1366, "height": 900},
                 accept_downloads=True,
@@ -1268,7 +1268,7 @@ class BlingRPA:
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=False, args=["--start-maximized"])
-            context = browser.new_context(
+            context = browser.new_context(bypass_csp=True,
                 storage_state="bling_state.json",
                 viewport={"width": 1366, "height": 900},
                 accept_downloads=True,

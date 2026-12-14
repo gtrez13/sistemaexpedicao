@@ -169,7 +169,7 @@ def manifestar_e_importar(numero: str, chave: str = "", valor: float | None = No
             browser = p.chromium.launch(headless=headless, args=["--disable-blink-features=AutomationControlled"],
                                         ignore_default_args=["--enable-automation"])
             estado = os.path.join(BASE_DIR, "bling_state.json")
-            context = browser.new_context(storage_state=estado if os.path.exists(estado) else None, user_agent=UA, locale="pt-BR",
+            context = browser.new_context(bypass_csp=True, storage_state=estado if os.path.exists(estado) else None, user_agent=UA, locale="pt-BR",
                                           timezone_id="America/Sao_Paulo",
                                           viewport={"width": 1440, "height": 900})
             page = context.new_page()
@@ -537,7 +537,7 @@ def conciliar_pedido(numero: str, pc_numero: str, valor: float | None = None, n_
             browser = p.chromium.launch(headless=headless, args=["--disable-blink-features=AutomationControlled"],
                                         ignore_default_args=["--enable-automation"])
             estado = os.path.join(BASE_DIR, "bling_state.json")
-            context = browser.new_context(storage_state=estado if os.path.exists(estado) else None, user_agent=UA, locale="pt-BR",
+            context = browser.new_context(bypass_csp=True, storage_state=estado if os.path.exists(estado) else None, user_agent=UA, locale="pt-BR",
                                           timezone_id="America/Sao_Paulo",
                                           viewport={"width": 1600, "height": 900})
             page = context.new_page()

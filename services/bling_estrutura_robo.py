@@ -371,7 +371,7 @@ def descobrir_estrutura(sku: str) -> List[Dict]:
             ]
         )
 
-        context = browser.new_context(
+        context = browser.new_context(bypass_csp=True,
             storage_state="bling_state.json",
             viewport={"width": 1280, "height": 720}
         )

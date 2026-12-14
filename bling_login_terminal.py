@@ -145,7 +145,7 @@ def main() -> int:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"],
                                     ignore_default_args=["--enable-automation"])
-        ctx = browser.new_context(storage_state=ESTADO if os.path.exists(ESTADO) else None, user_agent=UA, locale="pt-BR",
+        ctx = browser.new_context(bypass_csp=True, storage_state=ESTADO if os.path.exists(ESTADO) else None, user_agent=UA, locale="pt-BR",
                                   timezone_id="America/Sao_Paulo", viewport={"width": 1440, "height": 900})
         page = ctx.new_page()
         page.goto(URL, wait_until="domcontentloaded", timeout=90000)
