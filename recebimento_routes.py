@@ -154,6 +154,16 @@ def _garantir_tabelas():
                       sku TEXT, mult INTEGER NOT NULL DEFAULT 1, seq INTEGER, lote TEXT, criado_por TEXT, criado_em BIGINT,
                       bipado_por TEXT, bipado_em BIGINT, cancelado INTEGER NOT NULL DEFAULT 0)""")
         c.execute("CREATE INDEX IF NOT EXISTS ix_receb_etq_item ON receb_etq (item_id)")
+        # 14/12 (BOLSA TERMOGEL PEQ CX C/24: 6 caixas na nota = 144 bolsas): etiqueta de UNIDADE do estoque quando a nota vem
+        # em caixa. divisor = unidades do estoque por unidade da nota; a etiqueta vale mult/divisor unidades da NOTA.
+        if pg:
+            if not c.execute("SELECT 1 FROM information_schema.columns WHERE table_name='receb_etq' AND column_name='divisor'").fetchone():
+                c.execute("ALTER TABLE receb_etq ADD COLUMN IF NOT EXISTS divisor TEXT")
+        else:
+            try:
+                c.execute("ALTER TABLE receb_etq ADD COLUMN divisor TEXT")
+            except Exception:
+                pass
         # rastreio da unidade (18/11): uso atual da etiqueta em cada etapa + histórico de tudo que aconteceu com ela
         c.execute("""CREATE TABLE IF NOT EXISTS etq_uso (codigo TEXT NOT NULL, etapa TEXT NOT NULL, sku TEXT, pedido TEXT,
                       quem TEXT, em BIGINT, dia TEXT, tk TEXT, PRIMARY KEY (codigo, etapa))""")
@@ -1486,9 +1496,29 @@ def _etq_ativa(c, nid) -> bool:
     return ETQ_UNICA == "estrito"
 
 
-def _unid_bipadas(c, iid) -> int:
-    r = c.execute("SELECT COALESCE(SUM(mult),0) AS u FROM receb_etq WHERE item_id=? AND cancelado=0 AND bipado_em IS NOT NULL", (iid,)).fetchone()
-    return int(r["u"] or 0)
+_U_ETQ = "(mult * 1.0 / CAST(COALESCE(NULLIF(divisor, ''), '1') AS REAL))"      # unidades da NOTA que a etiqueta vale (14/12: etiqueta de bolsa = 1/24 da caixa)
+
+
+def _div_item(it) -> int:
+    """Unidades do estoque por unidade da nota quando a nota vem em caixa/pacote (mult > 1); senão 1."""
+    m = _mult(dict(it) if it is not None else {})
+    return int(round(m)) if m > 1 else 1
+
+
+def _div_etq(e) -> int:
+    try:
+        return max(1, int(float(dict(e).get("divisor") or 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _unid_bipadas(c, iid) -> float:
+    """Unidades da NOTA confirmadas pelas etiquetas bipadas. Soma em fração exata: 144 etiquetas de 1/24 = 6 (não 5,9999...)."""
+    from fractions import Fraction
+    tot = Fraction(0)
+    for r in c.execute("SELECT mult, divisor FROM receb_etq WHERE item_id=? AND cancelado=0 AND bipado_em IS NOT NULL", (iid,)).fetchall():
+        tot += Fraction(int(r["mult"] or 1), _div_etq(r))
+    return int(tot) if tot.denominator == 1 else float(tot)
 
 
 def _confirmar_por_etiqueta(c, iid):
@@ -1508,12 +1538,12 @@ def _faltam_etiquetas(c, nid):
         return []
     out = []
     for it in c.execute("SELECT id, n_item, descricao, qtd_conferida FROM receb_itens WHERE nota_id=? ORDER BY n_item", (nid,)).fetchall():
-        conf = int(round(float(it["qtd_conferida"] or 0)))
+        conf = round(float(it["qtd_conferida"] or 0), 4)
         tem = c.execute("SELECT 1 FROM receb_etq WHERE item_id=? AND cancelado=0 LIMIT 1", (it["id"],)).fetchone()
         b = _unid_bipadas(c, it["id"])
         if conf <= 0 and b == 0:
             continue
-        if not tem or b != conf:
+        if not tem or abs(b - conf) > 1e-3:
             out.append({"item_id": it["id"], "n_item": it["n_item"], "descricao": it["descricao"], "conferido": conf, "bipadas": b, "sem_etiqueta": not tem})
     return out
 
@@ -1524,22 +1554,21 @@ def _etq_info(c, nid, d):
     d["etq_suporte"] = not ETQ_DESLIGADA
     d["etq_unica"] = _etq_ativa(c, nid)                 # estrito: só bipando a etiqueta
     d["etq_confirmar"] = ETQ_UNICA == "fim" and _tem_etq(c, nid)    # fim: fecha só com todas as etiquetas bipadas
-    rows = c.execute("SELECT item_id, COUNT(*) AS n, SUM(mult) AS u, SUM(CASE WHEN bipado_em IS NOT NULL THEN 1 ELSE 0 END) AS nb, "
-                     "SUM(CASE WHEN bipado_em IS NOT NULL THEN mult ELSE 0 END) AS ub FROM receb_etq "
+    rows = c.execute(f"SELECT item_id, COUNT(*) AS n, SUM({_U_ETQ}) AS u, SUM(CASE WHEN bipado_em IS NOT NULL THEN 1 ELSE 0 END) AS nb, "
+                     f"SUM(CASE WHEN bipado_em IS NOT NULL THEN {_U_ETQ} ELSE 0 END) AS ub FROM receb_etq "
                      "WHERE nota_id=? AND cancelado=0 GROUP BY item_id", (nid,)).fetchall()
     por = {int(r["item_id"]): r for r in rows}
     for it in d.get("itens") or []:
         r = por.get(int(it["id"]))
         it["etq_n"] = int(r["n"] or 0) if r else 0
-        it["etq_unid"] = int(r["u"] or 0) if r else 0
+        it["etq_unid"] = round(float(r["u"] or 0), 4) if r else 0
         it["etq_bipadas"] = int(r["nb"] or 0) if r else 0
-        it["etq_unid_bipadas"] = int(r["ub"] or 0) if r else 0
+        it["etq_unid_bipadas"] = round(float(r["ub"] or 0), 4) if r else 0
 
 
 def _recontar(c, iid):
     """Item conferido = soma das unidades das etiquetas bipadas (cada código uma vez)."""
-    u = c.execute("SELECT COALESCE(SUM(mult),0) AS u FROM receb_etq WHERE item_id=? AND cancelado=0 AND bipado_em IS NOT NULL", (iid,)).fetchone()["u"]
-    u = float(u or 0)
+    u = _unid_bipadas(c, iid)
     c.execute("UPDATE receb_itens SET qtd_conferida=?, qtd_bipada=? WHERE id=?", (u, str(u), iid))
     return u
 
@@ -1587,10 +1616,11 @@ def _item_resp(c, iid):
     novo = dict(c.execute("SELECT * FROM receb_itens WHERE id=?", (iid,)).fetchone())
     novo["qtd_nf"] = float(novo["qtd_nf"] or 0); novo["qtd_conferida"] = float(novo["qtd_conferida"] or 0)
     _num_bip(novo)
-    r = c.execute("SELECT COUNT(*) AS n, SUM(mult) AS u, SUM(CASE WHEN bipado_em IS NOT NULL THEN 1 ELSE 0 END) AS nb FROM receb_etq "
+    r = c.execute(f"SELECT COUNT(*) AS n, SUM({_U_ETQ}) AS u, SUM(CASE WHEN bipado_em IS NOT NULL THEN 1 ELSE 0 END) AS nb, "
+                  f"SUM(CASE WHEN bipado_em IS NOT NULL THEN {_U_ETQ} ELSE 0 END) AS ub FROM receb_etq "
                   "WHERE item_id=? AND cancelado=0", (iid,)).fetchone()
-    novo["etq_n"], novo["etq_unid"], novo["etq_bipadas"] = int(r["n"] or 0), int(r["u"] or 0), int(r["nb"] or 0)
-    novo["etq_unid_bipadas"] = int(novo["qtd_conferida"])
+    novo["etq_n"], novo["etq_unid"], novo["etq_bipadas"] = int(r["n"] or 0), round(float(r["u"] or 0), 4), int(r["nb"] or 0)
+    novo["etq_unid_bipadas"] = round(float(r["ub"] or 0), 4)
     return novo
 
 
@@ -1616,6 +1646,7 @@ def etiquetas_codigos(nid):
             it = c.execute("SELECT * FROM receb_itens WHERE id=? AND nota_id=?", (iid, nid)).fetchone()
             if not it:
                 return jsonify({"error": f"Item {iid} não é desta nota."}), 400
+            dv = _div_item(it)          # 14/12: nota em caixa de dv -> etiqueta por unidade do ESTOQUE (bolsa), vale 1/dv da caixa
             grupos = []
             for g in ped.get("grupos") or []:
                 sku = str(g.get("sku") or "").strip()
@@ -1628,15 +1659,16 @@ def etiquetas_codigos(nid):
             exist = [dict(r) for r in c.execute("SELECT * FROM receb_etq WHERE item_id=? AND cancelado=0 ORDER BY seq", (iid,)).fetchall()]
             usados, plano = set(), []
             for sku, mult, q in grupos:
-                mesmos = [e for e in exist if e["sku"] == sku and int(e["mult"]) == mult and e["codigo"] not in usados][:q]
+                mesmos = [e for e in exist if e["sku"] == sku and int(e["mult"]) == mult and _div_etq(e) == dv
+                          and e["codigo"] not in usados][:q]
                 usados.update(e["codigo"] for e in mesmos)
                 plano.append((sku, mult, q, mesmos))
             bip_fora = [e for e in exist if e["codigo"] not in usados and e["bipado_em"]]
-            unid = sum(m * q for _, m, q, _ in plano) + sum(int(e["mult"]) for e in bip_fora)
-            nf = int(-(-float(it["qtd_nf"] or 0) // 1))
+            unid = sum(m * q for _, m, q, _ in plano) / dv + sum(int(e["mult"]) / _div_etq(e) for e in bip_fora)
+            nf = float(it["qtd_nf"] or 0)
             pendentes = [e for e in exist if not e["bipado_em"]]
-            if unid > nf and not eh_gestor() and pendentes:
-                return jsonify({"error": f"{it['descricao'][:40]}: a nota tem {nf} unidade(s) e isso daria {unid}. Etiqueta a mais só "
+            if unid > nf + 1e-6 and not eh_gestor() and pendentes:
+                return jsonify({"error": f"{it['descricao'][:40]}: a nota tem {nf * dv:g} unidade(s) e isso daria {unid * dv:g}. Etiqueta a mais só "
                                          "depois de bipar todas as que já saíram (sobrou produto), ou com o supervisor.",
                                 "tipo": "acima_da_nota", "item_id": iid}), 403
             seq = int(c.execute("SELECT COALESCE(MAX(seq),0) AS m FROM receb_etq WHERE item_id=?", (iid,)).fetchone()["m"] or 0)
@@ -1650,10 +1682,10 @@ def etiquetas_codigos(nid):
                         cod = _novo_cod()
                         if not c.execute("SELECT 1 FROM receb_etq WHERE codigo=?", (cod,)).fetchone():
                             break
-                    c.execute("INSERT INTO receb_etq (codigo, nota_id, item_id, sku, mult, seq, lote, criado_por, criado_em) VALUES (?,?,?,?,?,?,?,?,?)",
-                              (cod, nid, iid, sku, mult, seq, lote, _quem(), _agora()))
+                    c.execute("INSERT INTO receb_etq (codigo, nota_id, item_id, sku, mult, seq, lote, criado_por, criado_em, divisor) "
+                              "VALUES (?,?,?,?,?,?,?,?,?,?)", (cod, nid, iid, sku, mult, seq, lote, _quem(), _agora(), str(dv) if dv > 1 else None))
                     cods.append({"codigo": cod, "bipado": False})
-                res.append({"sku": sku, "mult": mult, "codigos": cods})
+                res.append({"sku": sku, "mult": mult, "divisor": dv, "codigos": cods})
             # etiqueta que não foi bipada e saiu desta impressão (trocou unidade <-> kit, diminuiu): deixa de valer
             for e in exist:
                 if e["codigo"] not in usados and not e["bipado_em"]:
