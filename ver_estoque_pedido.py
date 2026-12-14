@@ -44,9 +44,12 @@ def mostrar(pid, qtd, rec=""):
 args = sys.argv[1:] or ["27682770483"]
 if args[0] in ("-p", "--produto"):                                # 14/12: pelo código/EAN do produto
     for cod in args[1:]:
-        ps = get("/produtos", {"codigos[]": cod, "limite": 10}).get("data") or []
-        if not ps:
-            ps = get("/produtos", {"pesquisa": cod, "limite": 10}).get("data") or []
+        ps = [x for x in get("/produtos", {"codigos[]": cod, "limite": 10}).get("data") or [] if str(x.get("codigo")) == cod]
+        if not ps:                                                 # EAN: confere no cadastro (a busca do Bling traz parecidos)
+            for x in get("/produtos", {"pesquisa": cod, "limite": 20}).get("data") or []:
+                det = get(f"/produtos/{x['id']}").get("data") or {}
+                if cod in (str(det.get("gtin") or ""), str(det.get("gtinEmbalagem") or ""), str(det.get("codigo") or "")):
+                    ps.append(det)
         if not ps:
             print(f"\n{cod}: produto não encontrado no Bling")
         for p in ps:

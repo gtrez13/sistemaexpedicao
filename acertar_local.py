@@ -26,10 +26,15 @@ def get(path, params=None):
     return b._get_json(path, params=params) or {}
 
 
-dep = next((d["id"] for d in get("/depositos", {"limite": 100}).get("data") or []
-            if (d.get("descricao") or "").strip().lower() == "local"), None)
-if not dep:
-    sys.exit("Não achei o depósito 'Local' no Bling. Nada foi alterado.")
+import os
+_deps = get("/depositos", {"limite": 100}).get("data") or []
+_env = str(os.getenv("BLING_DEPOSITO_ID") or "").strip()
+_d = (next((d for d in _deps if str(d["id"]) == _env), None) if _env else None) \
+    or next((d for d in _deps if (d.get("descricao") or "").strip().lower() == "local"), None) \
+    or next((d for d in _deps if d.get("padrao")), None)
+if not _d:
+    sys.exit("Não achei o depósito (BLING_DEPOSITO_ID, 'Local' ou o padrão) no Bling. Nada foi alterado.")
+dep, DEP_NOME = _d["id"], _d.get("descricao") or str(_d["id"])
 
 ps = [p for p in get("/produtos", {"codigos[]": cod, "limite": 10}).get("data") or [] if str(p.get("codigo")) == cod]
 if not ps:                                         # pode ser o EAN (GTIN): confere no cadastro
@@ -53,7 +58,8 @@ def local():
 
 f0, v0 = local()
 print(f"Produto: {p.get('codigo')} | {p.get('nome')} | EAN {p.get('gtin') or '-'}")
-print(f"ANTES  Local: físico {f0} | disponível {v0}")
+print(f"Depósito: {DEP_NOME} (id {dep})")
+print(f"ANTES  {DEP_NOME}: físico {f0} | disponível {v0}")
 print(f"Contagem: {n:g}  ->  disponível deve ficar perto de {(v0 or 0) + n - (f0 or 0):g}")
 if not fazer:
     print("\n(só mostrando; para lançar, rode de novo com --fazer no final)")
@@ -62,6 +68,6 @@ r = b._post("/estoques", json={"produto": {"id": p["id"]}, "deposito": {"id": de
                                "observacoes": f"Contagem fisica {time.strftime('%d/%m')} - liberar faturamento (NF-e sem estoque)"})
 print("STATUS", r.status_code, (r.text or "")[:300])
 f1, v1 = local()
-print(f"DEPOIS Local: físico {f1} | disponível {v1}")
+print(f"DEPOIS {DEP_NOME}: físico {f1} | disponível {v1}")
 if (v1 or 0) < 0:
     print("ATENÇÃO: disponível ainda negativo. Tem mais pedido reservado do que a contagem: algum vai continuar travado.")
