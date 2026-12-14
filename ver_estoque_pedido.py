@@ -1,6 +1,7 @@
 """Por que o Bling não gera a NF-e de um pedido de venda ("Algum(s) item(s) da venda não possuem estoque disponível", código 74).
 Só lê: mostra cada item do pedido com o saldo físico e virtual em cada depósito (e os componentes, se for kit).
-Uso, na pasta do backend:  venv/bin/python ver_estoque_pedido.py <id do pedido no Bling ou nº do pedido ML> [...]"""
+Uso, na pasta do backend:  venv/bin/python ver_estoque_pedido.py <id do pedido no Bling ou nº do pedido ML> [...]
+                           venv/bin/python ver_estoque_pedido.py -p <código ou EAN do produto> [...]"""
 import sys
 import time
 
@@ -40,7 +41,20 @@ def mostrar(pid, qtd, rec=""):
                 mostrar(cid, qtd * float(c.get("quantidade") or 1), rec + "    (componente) ")
 
 
-for arg in sys.argv[1:] or ["27682770483"]:
+args = sys.argv[1:] or ["27682770483"]
+if args[0] in ("-p", "--produto"):                                # 14/12: pelo código/EAN do produto
+    for cod in args[1:]:
+        ps = get("/produtos", {"codigos[]": cod, "limite": 10}).get("data") or []
+        if not ps:
+            ps = get("/produtos", {"pesquisa": cod, "limite": 10}).get("data") or []
+        if not ps:
+            print(f"\n{cod}: produto não encontrado no Bling")
+        for p in ps:
+            print(f"\nProduto {cod}:")
+            mostrar(p["id"], 1)
+    sys.exit(0)
+
+for arg in args:
     pv = arg
     if len(arg) >= 13:                                            # nº do pedido do Mercado Livre
         lst = get("/pedidos/vendas", {"numerosLojas[]": arg, "limite": 10}).get("data") or []
