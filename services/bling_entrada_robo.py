@@ -87,12 +87,39 @@ class _Tela:
         except Exception:
             raise RoboErro(_msg_login(page, "não consegui preencher usuário e senha na tela de login"))
         sen.press("Enter")
-        try:
-            page.wait_for_function("() => !location.href.includes('login') || /incorret|inv[aá]lid|bloquead/i.test(document.body.innerText)", timeout=60000)
-        except Exception:
-            pass
-        if "login" in (page.url or ""):
-            raise RoboErro(_msg_login(page, "depois de Entrar continuou na tela de login (senha, captcha ou verificação)"))
+        # 14/12: com o Bling lento o login passava de 60 s e o robô desistia ("continuou na tela de login") sendo que a senha
+        # está certa (bling_login_terminal.py entrou com os mesmos dados). Espera até 4 min e, se ainda estiver no login
+        # sem erro de senha, recarrega e entra de novo uma vez.
+        for tentativa in (1, 2):
+            try:
+                page.wait_for_function("() => !location.href.includes('login') || /incorret|inv[aá]lid|bloquead|muitas tentativas/i.test(document.body.innerText)", timeout=240000)
+            except Exception:
+                pass
+            if "login" not in (page.url or ""):
+                break
+            try:
+                corpo = page.inner_text("body", timeout=3000) or ""
+            except Exception:
+                corpo = ""
+            if re.search(r"incorret|inv[aá]lid|bloquead|muitas tentativas", corpo, re.I):
+                raise RoboErro(_msg_login(page, "o Bling recusou o usuário/senha do .env (confira BLING_USER / BLING_PASS)"))
+            if any(re.search(r"captcha|turnstile|challenges\.cloudflare", f.url or "", re.I) for f in page.frames[1:]):
+                raise RoboErro(_msg_login(page, "o Bling pediu CAPTCHA no login: entre uma vez com bling_login_terminal.py ou com tela"))
+            if tentativa == 2:
+                raise RoboErro(_msg_login(page, "depois de Entrar (2 tentativas, 4 min cada) continuou na tela de login"))
+            print("🔐 [ROBO ENTRADA] login demorou: recarregando e tentando de novo...", flush=True)
+            try:
+                page.goto(page.url, wait_until="domcontentloaded", timeout=90000)
+                page.wait_for_selector("#username", state="visible", timeout=60000)
+                page.wait_for_timeout(1200)
+                usu = page.locator("#username").first
+                sen = page.locator("#login-password, input[type='password']").first
+                usu.click(); usu.fill(""); usu.press_sequentially(user, delay=35)
+                sen.click(); sen.fill(""); sen.press_sequentially(pwd, delay=35)
+                page.wait_for_timeout(400)
+                sen.press("Enter")
+            except Exception:
+                raise RoboErro(_msg_login(page, "não consegui refazer o login depois da demora"))
         try:
             page.wait_for_load_state("domcontentloaded", timeout=60000)
         except Exception:
