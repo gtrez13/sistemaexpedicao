@@ -620,7 +620,7 @@ def _nota_dict(c, nid: int, com_pc: bool = True) -> dict | None:
     d["tem_xml"] = bool(r["xml"])
     d["valor"] = float(r["valor"] or 0)
     itens = [dict(x) for x in c.execute("SELECT * FROM receb_itens WHERE nota_id=? ORDER BY n_item", (nid,)).fetchall()]
-    if r["status"] in ("aguardando", "conferindo") and not r["entrada_etapa"]:
+    if r["status"] in ("aguardando", "conferindo", "recusada") and not r["entrada_etapa"]:
         _aplicar_ignorar(c, r, itens)
     d["itens_ignorados"] = [{"id": it["id"], "n_item": it["n_item"], "descricao": it["descricao"], "cprod": it.get("cprod"),
                              "qtd_nf": float(it["qtd_nf"] or 0), "valor_unit": float(it.get("valor_unit") or 0),
@@ -2220,8 +2220,10 @@ def ignorar_item(nid, iid):
         it = c.execute("SELECT * FROM receb_itens WHERE id=? AND nota_id=?", (iid, nid)).fetchone()
         if not r or not it:
             return jsonify({"error": "Item não encontrado."}), 404
-        if r["status"] not in ("aguardando", "conferindo") or r["entrada_etapa"]:
+        if r["status"] not in ("aguardando", "conferindo", "recusada") or r["entrada_etapa"]:
             return jsonify({"error": "A nota já foi conferida/lançada: reabra antes."}), 409
+        if r["status"] == "recusada":   # 15/12: a recusa veio justamente desses itens -> volta para conferência, motivos limpos
+            c.execute("UPDATE receb_notas SET status='conferindo', motivos=NULL WHERE id=?", (nid,))
         cnpj, cprod = _dig(r["fornecedor_cnpj"]), str(it["cprod"] or "").strip()
         if ign:
             if c.execute("SELECT 1 FROM receb_etq WHERE item_id=? AND cancelado=0 AND bipado_em IS NOT NULL LIMIT 1", (iid,)).fetchone():
