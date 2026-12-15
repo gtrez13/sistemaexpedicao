@@ -1858,6 +1858,38 @@ def _txt_uso(r) -> str:
     return f"{r.get('quem') or '?'} às {_hora_sp(r.get('em'))}{ped}"
 
 
+@recebimento_routes.post("/recebimento/etiquetas/avulsa")
+@login_required
+def etiquetas_avulsa():
+    """15/12 (Biel): produto sem etiqueta na prateleira (Separação/FULL/Expedição): gera etiquetas com CÓDIGO ÚNICO na hora, para
+    colar e bipar (sem digitar código). Ficam fora de nota (nota_id=0) e o evento 'avulsa' registra quem imprimiu, onde e por quê.
+    Corpo: {sku, qtd (1-50), lote?, etapa?, pedido?}"""
+    d = request.get_json(silent=True) or {}
+    sku = str(d.get("sku") or "").strip()[:80]
+    lote = re.sub(r"[*\s]+", "", str(d.get("lote") or ""))[:40] or None
+    etapa = str(d.get("etapa") or "separacao").strip().lower()[:20]
+    pedido = str(d.get("pedido") or "").strip()[:60] or None
+    try:
+        qtd = int(d.get("qtd") or 1)
+    except (TypeError, ValueError):
+        qtd = 0
+    if not sku or not 1 <= qtd <= 50:
+        return jsonify({"success": False, "error": "SKU e quantidade (1 a 50) obrigatórios."}), 400
+    garantir_tabelas()
+    quem, agora, cods = _quem(), _agora(), []
+    with db_session() as c:
+        for i in range(qtd):
+            for _ in range(8):
+                cod = _novo_cod()
+                if not c.execute("SELECT 1 FROM receb_etq WHERE codigo=?", (cod,)).fetchone():
+                    break
+            c.execute("INSERT INTO receb_etq (codigo, nota_id, item_id, sku, mult, seq, lote, criado_por, criado_em) VALUES (?,?,?,?,?,?,?,?,?)",
+                      (cod, 0, 0, sku, 1, i + 1, lote, quem, agora))
+            _evento(c, cod, etapa, "avulsa", sku, pedido, quem, "produto sem etiqueta: impressa na hora")
+            cods.append(cod)
+    return jsonify({"success": True, "sku": sku, "lote": lote, "codigos": cods})
+
+
 @recebimento_routes.post("/recebimento/unidade/usar")
 @login_required
 def unidade_usar():
