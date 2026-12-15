@@ -135,7 +135,8 @@ def _garantir_tabelas():
                         ("receb_notas", "entrada_msg"), ("receb_notas", "entrada_erro"), ("receb_notas", "entrada_resumo"),
                         ("receb_itens", "qtd_bipada"), ("receb_itens", "ajuste_por"), ("receb_itens", "fabricacao"),
                         ("receb_itens", "serie"), ("receb_itens", "validade_indet"),   # nº de série e validade indeterminada (Biel 25/11)
-                        ("receb_itens", "mult")):   # 09/12: item da nota que é PACOTE do produto do pedido (PC10 = 10 unidades)
+                        ("receb_itens", "mult"),
+                        ("receb_itens", "ignorar")):   # 15/12: item que NÃO é produto (caixa de embalagem etc.): fora da conferência e da entrada   # 09/12: item da nota que é PACOTE do produto do pedido (PC10 = 10 unidades)
             if pg:
                 # só altera se faltar a coluna (ALTER trava a tabela; e um erro engolido aqui estragava a transação inteira)
                 tem = c.execute("SELECT 1 FROM information_schema.columns WHERE table_name=? AND column_name=?", (tb, col)).fetchone()
@@ -150,6 +151,9 @@ def _garantir_tabelas():
                       mensagem TEXT, resposta TEXT, enviado TEXT, por TEXT, em BIGINT)""")
         c.execute("CREATE TABLE IF NOT EXISTS receb_pc_cache (cnpj TEXT PRIMARY KEY, dados TEXT, em BIGINT)")
         c.execute("CREATE TABLE IF NOT EXISTS receb_kits (sku_key TEXT PRIMARY KEY, dados TEXT, em BIGINT)")
+        # 15/12 (Biel): "não é produto" lembrado por fornecedor + código dele: na próxima nota já vem ignorado sozinho
+        c.execute("""CREATE TABLE IF NOT EXISTS receb_ignorar (fornecedor_cnpj TEXT NOT NULL, cprod TEXT NOT NULL, descricao TEXT,
+                      por TEXT, em BIGINT, PRIMARY KEY (fornecedor_cnpj, cprod))""")
         c.execute("""CREATE TABLE IF NOT EXISTS receb_etq (codigo TEXT PRIMARY KEY, nota_id BIGINT NOT NULL, item_id BIGINT NOT NULL,
                       sku TEXT, mult INTEGER NOT NULL DEFAULT 1, seq INTEGER, lote TEXT, criado_por TEXT, criado_em BIGINT,
                       bipado_por TEXT, bipado_em BIGINT, cancelado INTEGER NOT NULL DEFAULT 0)""")
@@ -584,6 +588,30 @@ def _enderecos(c, itens):
         it["enderecos"] = por.get(str(it.get("sku") or "").strip().lower(), [])
 
 
+def _ignorar_item(c, it, txt):
+    """Marca o item como 'não é produto': zera a conferência e cancela as etiquetas dele."""
+    c.execute("UPDATE receb_itens SET ignorar=?, qtd_conferida=0, qtd_bipada=NULL WHERE id=?", (txt, it["id"]))
+    c.execute("UPDATE receb_etq SET cancelado=1 WHERE item_id=? AND cancelado=0 AND bipado_em IS NULL", (it["id"],))
+
+
+def _aplicar_ignorar(c, r, itens):
+    """Item da nota que o supervisor já marcou como 'não é produto' para esse fornecedor + código: ignora sozinho."""
+    cnpj = _dig(r["fornecedor_cnpj"])
+    cods = [str(it.get("cprod") or "").strip() for it in itens if not it.get("ignorar") and str(it.get("cprod") or "").strip()]
+    if not cnpj or not cods:
+        return
+    try:
+        regras = {x["cprod"]: x for x in c.execute("SELECT * FROM receb_ignorar WHERE fornecedor_cnpj=?", (cnpj,)).fetchall()}
+    except Exception:
+        return
+    for it in itens:
+        rg = regras.get(str(it.get("cprod") or "").strip())
+        if rg and not it.get("ignorar") and not it.get("sku"):
+            txt = f"auto: {rg['por'] or '?'} marcou que não é produto"
+            _ignorar_item(c, it, txt)
+            it["ignorar"] = txt
+
+
 def _nota_dict(c, nid: int, com_pc: bool = True) -> dict | None:
     r = c.execute("SELECT * FROM receb_notas WHERE id=?", (nid,)).fetchone()
     if not r:
@@ -592,6 +620,13 @@ def _nota_dict(c, nid: int, com_pc: bool = True) -> dict | None:
     d["tem_xml"] = bool(r["xml"])
     d["valor"] = float(r["valor"] or 0)
     itens = [dict(x) for x in c.execute("SELECT * FROM receb_itens WHERE nota_id=? ORDER BY n_item", (nid,)).fetchall()]
+    if r["status"] in ("aguardando", "conferindo") and not r["entrada_etapa"]:
+        _aplicar_ignorar(c, r, itens)
+    d["itens_ignorados"] = [{"id": it["id"], "n_item": it["n_item"], "descricao": it["descricao"], "cprod": it.get("cprod"),
+                             "qtd_nf": float(it["qtd_nf"] or 0), "valor_unit": float(it.get("valor_unit") or 0),
+                             "total": round(float(it["qtd_nf"] or 0) * float(it.get("valor_unit") or 0), 2), "ignorar": it["ignorar"]}
+                            for it in itens if it.get("ignorar")]
+    itens = [it for it in itens if not it.get("ignorar")]
     for it in itens:
         it["qtd_nf"] = float(it["qtd_nf"] or 0); it["qtd_conferida"] = float(it["qtd_conferida"] or 0)
         _num_bip(it)
@@ -2169,6 +2204,41 @@ def confirmar_item(nid, iid):
     return jsonify({"success": True, "item": novo, "falta": novo["qtd_nf"] - novo["qtd_conferida"]})
 
 
+@recebimento_routes.post("/recebimento/notas/<int:nid>/itens/<int:iid>/ignorar")
+@login_required
+def ignorar_item(nid, iid):
+    """15/12 (Biel): item que não é produto (caixa de embalagem, brinde...): sai da comparação com o pedido, da conferência,
+    das etiquetas e da entrada de estoque. Só supervisor/admin. Corpo: {ignorar: true|false, lembrar: true (padrão)}.
+    lembrar = na próxima nota desse fornecedor com o mesmo código, já vem ignorado."""
+    if not eh_gestor():
+        return jsonify({"error": "Só o supervisor marca item como 'não é produto'."}), 403
+    d = request.get_json(silent=True) or {}
+    ign, lembrar = bool(d.get("ignorar", True)), bool(d.get("lembrar", True))
+    garantir_tabelas()
+    with db_session() as c:
+        r = c.execute("SELECT * FROM receb_notas WHERE id=?", (nid,)).fetchone()
+        it = c.execute("SELECT * FROM receb_itens WHERE id=? AND nota_id=?", (iid, nid)).fetchone()
+        if not r or not it:
+            return jsonify({"error": "Item não encontrado."}), 404
+        if r["status"] not in ("aguardando", "conferindo") or r["entrada_etapa"]:
+            return jsonify({"error": "A nota já foi conferida/lançada: reabra antes."}), 409
+        cnpj, cprod = _dig(r["fornecedor_cnpj"]), str(it["cprod"] or "").strip()
+        if ign:
+            if c.execute("SELECT 1 FROM receb_etq WHERE item_id=? AND cancelado=0 AND bipado_em IS NOT NULL LIMIT 1", (iid,)).fetchone():
+                return jsonify({"error": "Esse item já tem etiqueta bipada: desbipe antes de marcar que não é produto."}), 409
+            _ignorar_item(c, it, f"{_quem()} em {time.strftime('%d/%m %H:%M')}")
+            if lembrar and cnpj and cprod:
+                c.execute("DELETE FROM receb_ignorar WHERE fornecedor_cnpj=? AND cprod=?", (cnpj, cprod))
+                c.execute("INSERT INTO receb_ignorar (fornecedor_cnpj, cprod, descricao, por, em) VALUES (?,?,?,?,?)",
+                          (cnpj, cprod, (it["descricao"] or "")[:200], _quem(), _agora()))
+        else:
+            c.execute("UPDATE receb_itens SET ignorar=NULL WHERE id=?", (iid,))
+            if cnpj and cprod:
+                c.execute("DELETE FROM receb_ignorar WHERE fornecedor_cnpj=? AND cprod=?", (cnpj, cprod))
+        out = _nota_dict(c, nid)
+    return jsonify(out)
+
+
 @recebimento_routes.post("/recebimento/notas/<int:nid>/itens/<int:iid>")
 @login_required
 def editar_item(nid, iid):
@@ -2570,7 +2640,8 @@ def _conciliar_pc(nid, r, pc, nf, quem):
         skus = []
         try:
             with db_session() as c:
-                skus = [x["sku"] for x in c.execute("SELECT sku FROM receb_itens WHERE nota_id=? ORDER BY n_item, id", (nid,)).fetchall()]
+                skus = [("__IGNORAR__" if x["ignorar"] else x["sku"])
+                        for x in c.execute("SELECT sku, ignorar FROM receb_itens WHERE nota_id=? ORDER BY n_item, id", (nid,)).fetchall()]
         except Exception:
             skus = []
         out = conciliar_pedido(r["numero"], pc["numero"], valor=float(r["valor"] or 0) or None,
@@ -2707,8 +2778,14 @@ def plano_entrada(nid, resumo=None):
             ponto(False, "Nota", "não encontrada")
             return plano
         itens = [dict(x) for x in c.execute("SELECT * FROM receb_itens WHERE nota_id=? ORDER BY n_item", (nid,)).fetchall()]
+    ign = [it for it in itens if it.get("ignorar")]
+    itens = [it for it in itens if not it.get("ignorar")]
     plano["nota"] = {"numero": r["numero"], "serie": r["serie"], "fornecedor": r["fornecedor_nome"]}
     ponto(r["status"] == "conferida", "Conferência", "nota conferida" if r["status"] == "conferida" else f"a nota está '{r['status']}': confira antes")
+    if ign:
+        ponto(None, "Não é produto", f"{len(ign)} item(ns) fora do estoque e da conciliação: "
+              + "; ".join(f"{i['n_item']} {(i['descricao'] or '')[:30]} ({_brl(float(i['qtd_nf'] or 0) * float(i.get('valor_unit') or 0))})" for i in ign)
+              + ". Continuam na nota e nas contas a pagar")
     if not r["pedido_compra_id"]:
         ponto(False, "Pedido de compra", "nenhum pedido vinculado")
         return plano

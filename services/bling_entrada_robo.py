@@ -600,6 +600,9 @@ def conciliar_pedido(numero: str, pc_numero: str, valor: float | None = None, n_
                     # (conferido na tela 19/11 15:13: desfaz o "Novo produto", busca o SKU em "Pesquisar produtos no sistema",
                     # escolhe na lista; o card passa a mostrar "SKU - NOME" e o botão Pedido de compra)
                     sku_k = (skus[k] if skus and k < len(skus) else "") or ""
+                    if sku_k == "__IGNORAR__":      # 15/12: 'não é produto' no WMS (caixa de embalagem): não liga nem concilia
+                        passo(f"item {k + 1}: não é produto (marcado no WMS): deixei sem conciliar")
+                        continue
                     if "Novo produto" in card.inner_text(timeout=5000):
                         if not sku_k:
                             raise RoboErro(f"item {k + 1}: a nota traz um produto que não existe no cadastro do Bling ('Novo produto') e o WMS "
