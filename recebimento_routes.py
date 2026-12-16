@@ -1120,6 +1120,52 @@ def _item_pc(pc, it):
     return boas[0] if len(boas) == 1 else alvo
 
 
+def _corrigir_sku_pelo_pedido(r, itens, pc_itens, ponto=None):
+    """16/12 (pedido 3343 TERMOGEL): o comprador corrigiu o PRODUTO no pedido de compra do Bling depois da conferência e o item
+    da nota ficou com o SKU velho ("não achei o produto no pedido"). Se o SKU do item não está mais no pedido e sobra UM item
+    do pedido que bate em quantidade (com caixa/pacote) e valor, o pedido manda: troca o SKU do item, das etiquetas dele e o
+    vínculo aprendido do fornecedor."""
+    usados, faltam = set(), []
+    for it in itens:
+        x = _item_pc({"itens": pc_itens}, it) if it.get("sku") or it.get("cprod") else None
+        if x:
+            usados.add(id(x))
+        else:
+            faltam.append(it)
+    sobra = [x for x in pc_itens if id(x) not in usados and x.get("sku") and x.get("pid")]
+    if not faltam or not sobra:
+        return
+    for it in faltam:
+        q_nf = float(it.get("qtd_nf") or 0) * _mult(it)
+        t_nf = float(it.get("qtd_nf") or 0) * float(it.get("valor_unit") or 0)
+
+        def bate_q(x):
+            return abs(q_nf - float(x.get("qtd") or 0)) < 1e-6
+
+        def bate_t(x):
+            t_pc = float(x.get("qtd") or 0) * float(x.get("valor") or 0)
+            return abs(t_nf - t_pc) <= max(0.05, 0.02 * max(t_nf, t_pc))
+        cands = [x for x in sobra if bate_q(x) and bate_t(x)]
+        if not cands and len(faltam) == 1 and len(sobra) == 1 and (bate_q(sobra[0]) or bate_t(sobra[0])):
+            cands = sobra[:]
+        if len(cands) != 1:
+            continue
+        x, velho = cands[0], it.get("sku")
+        with db_session() as c:
+            c.execute("UPDATE receb_itens SET sku=? WHERE id=?", (x["sku"], it["id"]))
+            c.execute("UPDATE receb_etq SET sku=? WHERE item_id=? AND cancelado=0", (x["sku"], it["id"]))
+            if it.get("cprod") and r["fornecedor_cnpj"]:
+                c.execute("DELETE FROM receb_vinculos WHERE fornecedor_cnpj=? AND cprod=?", (r["fornecedor_cnpj"], it["cprod"]))
+                c.execute("INSERT INTO receb_vinculos (fornecedor_cnpj, cprod, sku, criado_por, criado_em) VALUES (?,?,?,?,?)",
+                          (r["fornecedor_cnpj"], it["cprod"], x["sku"], "pedido corrigido", _agora()))
+        it["sku"] = x["sku"]
+        sobra.remove(x)
+        print(f"[RECEB] nota {r['id']} item {it['n_item']}: SKU {velho} não está mais no pedido -> {x['sku']} ({str(x.get('descricao'))[:40]})", flush=True)
+        if ponto:
+            ponto(None, f"Item {it['n_item']}", f"o pedido foi corrigido no Bling: SKU {velho or '-'} -> {x['sku']} ({str(x.get('descricao') or '')[:40]}). "
+                                                 f"Reimprima as etiquetas desse item (a etiqueta velha tem o SKU antigo)")
+
+
 def _preencher_skus_pelo_pedido(c, d: dict):
     """Com o pedido vinculado, item sem SKU pega o SKU do item do pedido de mesmo código do fornecedor (e aprende)."""
     pc = d.get("pedido_compra")
@@ -2829,6 +2875,7 @@ def plano_entrada(nid, resumo=None):
     # itens: produto do Bling pelo item do pedido (SKU / código do fornecedor)
     pc_itens = [{"sku": (i.get("produto") or {}).get("codigo"), "cprod": i.get("codigoFornecedor"), "pid": (i.get("produto") or {}).get("id"),
                  "descricao": i.get("descricao"), "valor": i.get("valor"), "qtd": i.get("quantidade")} for i in pc.get("itens") or []]
+    _corrigir_sku_pelo_pedido(r, itens, pc_itens, ponto)
     ids = []
     rastros = None
     for it in itens:
