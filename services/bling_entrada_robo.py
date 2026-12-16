@@ -603,7 +603,20 @@ def conciliar_pedido(numero: str, pc_numero: str, valor: float | None = None, n_
                     if sku_k == "__IGNORAR__":      # 15/12: 'não é produto' no WMS (caixa de embalagem): não liga nem concilia
                         passo(f"item {k + 1}: não é produto (marcado no WMS): deixei sem conciliar")
                         continue
-                    if "Novo produto" in card.inner_text(timeout=5000):
+                    txt_card = card.inner_text(timeout=5000)
+                    # 16/12 (MedicalD NF 1476, pedido 965): o Bling liga o item da nota a um produto pelo vínculo antigo do
+                    # fornecedor; se for OUTRO produto (127V x 220V...), o pedido não aparece pra ele. O SKU conferido no WMS
+                    # manda: se o card não está com ele, troca antes de conciliar.
+                    if sku_k and "Novo produto" not in txt_card and not re.search(r"(?<![0-9A-Za-z])" + re.escape(sku_k) + r"\s*-\s", txt_card, re.I):
+                        atual = re.sub(r"\s+", " ", txt_card).strip()[:70]
+                        if card.locator(".unlink-card").count() == 0:
+                            raise RoboErro(f"item {k + 1}: no Bling a nota está ligada a outro produto ({atual}) e o WMS conferiu {sku_k}; "
+                                           f"não achei como trocar na tela: troque o produto do item no Bling e clique Continuar "
+                                           f"(foto: {_foto(page, f'{numero}_conc_item{k + 1}_outro')})")
+                        nome_opc = _ligar_sku(page, card, sku_k, k, numero, passo)
+                        passo(f"item {k + 1}: estava ligado a outro produto no Bling ({atual}); troquei para {sku_k} ({nome_opc})")
+                        txt_card = card.inner_text(timeout=5000)
+                    if "Novo produto" in txt_card:
                         if not sku_k:
                             raise RoboErro(f"item {k + 1}: a nota traz um produto que não existe no cadastro do Bling ('Novo produto') e o WMS "
                                            f"não sabe o SKU dele (foto: {_foto(page, f'{numero}_conc_item{k + 1}_novo')})")
@@ -641,7 +654,9 @@ def conciliar_pedido(numero: str, pc_numero: str, valor: float | None = None, n_
                     try:
                         opc.wait_for(state="visible", timeout=30000)
                     except PWTimeout:
-                        raise RoboErro(f"item {k + 1}: o pedido {pc_numero} não aparece para esse produto (sem saldo ou outro fornecedor) "
+                        lst = re.sub(r"\s+", " ", page.locator("ul.Dropdown:visible").first.inner_text(timeout=2000) if page.locator("ul.Dropdown:visible").count() else "").strip()[:120]
+                        raise RoboErro(f"item {k + 1} ({re.sub(chr(10), ' ', txt_card).strip()[:60]}): o pedido {pc_numero} não aparece para esse "
+                                       f"produto no Bling (o pedido não tem esse produto com saldo){'; a lista mostrou: ' + lst if lst else ''} "
                                        f"(foto: {_foto(page, f'{numero}_conc_item{k + 1}')})")
                     opc.click(timeout=10000)
                     page.wait_for_timeout(1200)
