@@ -600,8 +600,34 @@ def conciliar_pedido(numero: str, pc_numero: str, valor: float | None = None, n_
                     # (conferido na tela 19/11 15:13: desfaz o "Novo produto", busca o SKU em "Pesquisar produtos no sistema",
                     # escolhe na lista; o card passa a mostrar "SKU - NOME" e o botão Pedido de compra)
                     sku_k = (skus[k] if skus and k < len(skus) else "") or ""
-                    if sku_k == "__IGNORAR__":      # 15/12: 'não é produto' no WMS (caixa de embalagem): não liga nem concilia
-                        passo(f"item {k + 1}: não é produto (marcado no WMS): deixei sem conciliar")
+                    if sku_k == "__IGNORAR__":
+                        # 15/12-16/12: 'não é produto' no WMS (caixa de embalagem, separador): no painel do pedido escolhe
+                        # "Ignorar conciliação" e salva (deixar sem nada travava no fim: "N item(ns) ficaram sem conciliar")
+                        card.locator("button", has_text="Pedido de compra").first.click(timeout=15000)
+                        painel.wait_for(state="visible", timeout=30000)
+                        page.wait_for_timeout(800)
+                        for tent in range(3):
+                            if tent == 0:
+                                painel.locator("label.Checkbox-card", has_text="Ignorar concilia").first.click(timeout=15000)
+                            else:
+                                page.evaluate("""() => { const p = document.getElementById('slideIn-pedido-compra');
+                                    const l = [...p.querySelectorAll('label.Checkbox-card')].find(x => /Ignorar concilia/i.test(x.innerText));
+                                    if (l) { const r = l.querySelector('input') || document.getElementById(l.htmlFor); if (r && !r.checked) r.click(); else if (!r) l.click(); } }""")
+                            page.wait_for_timeout(700)
+                            marcado = page.evaluate("""() => { const p = document.getElementById('slideIn-pedido-compra');
+                                const l = [...p.querySelectorAll('label.Checkbox-card')].find(x => /Ignorar concilia/i.test(x.innerText));
+                                if (!l) return false; const r = l.querySelector('input') || document.getElementById(l.htmlFor);
+                                return r ? !!r.checked : /active|selected|checked/.test(l.className); }""")
+                            if marcado:
+                                break
+                        como = _clicar(page, "#btn-salvar-pedido-compra", "salvar_pedido", numero)
+                        try:
+                            painel.wait_for(state="hidden", timeout=30000)
+                        except PWTimeout:
+                            raise RoboErro(f"item {k + 1} (não é produto): o Bling não fechou o painel depois de 'Ignorar conciliação' + Salvar "
+                                           f"({como}) (foto: {_foto(page, f'{numero}_conc_item{k + 1}_ignorar')})")
+                        page.wait_for_timeout(600)
+                        passo(f"item {k + 1}: não é produto (marcado no WMS): 'Ignorar conciliação' no Bling")
                         continue
                     txt_card = card.inner_text(timeout=5000)
                     # 16/12 (MedicalD NF 1476, pedido 965): o Bling liga o item da nota a um produto pelo vínculo antigo do
@@ -676,8 +702,16 @@ def conciliar_pedido(numero: str, pc_numero: str, valor: float | None = None, n_
                     page.wait_for_timeout(600)
                     passo(f"item {k + 1}: pedido {pc_numero} (saldo {saldo})")
 
-                txt = page.locator("#tabela-conciliacao").inner_text(timeout=10000) if page.locator("#tabela-conciliacao").count() else page.inner_text("body")
-                nao = txt.count("Pedido não conciliado")
+                # só conta os itens que são produto: o "não é produto" pode continuar com o aviso, de propósito
+                nao = 0
+                for k in range(total):
+                    if skus and k < len(skus) and skus[k] == "__IGNORAR__":
+                        continue
+                    try:
+                        if "Pedido não conciliado" in cards.nth(k).inner_text(timeout=5000):
+                            nao += 1
+                    except Exception:
+                        pass
                 if nao:
                     raise RoboErro(f"{nao} item(ns) ficaram sem conciliar (foto: {_foto(page, f'{numero}_conc_faltou')})")
                 botao = page.locator("#botaoSalvarConciliacao")
