@@ -348,6 +348,52 @@ def _clicar(page, sel, nome, numero, timeout=8000):
     page.evaluate("s => document.querySelector(s).click()", sel)
     return f"clique por JS ({info})"
 
+_RX_MOTIVO = [r"n[aã]o (consta|est[aá]|faz parte|pertence|tem).{0,25}pedido", r"fora do pedido", r"sem pedido", r"brinde|bonifica",
+              r"embalagem|uso e consumo|consumo", r"outro"]
+
+
+def _motivo_ignorar(page, painel, k, numero):
+    """16/12: "Ignorar conciliação" exige "Selecione uma das opções" (motivo). Escolhe o que diz que o item não é do pedido
+    (ou brinde/embalagem/uso e consumo/outro). Serve para <select> e para o dropdown do Bling. Devolve o texto escolhido."""
+    from playwright.sync_api import TimeoutError as PWTimeout
+
+    def melhor(textos):
+        limpos = [(i, re.sub(r"\s+", " ", t).strip()) for i, t in enumerate(textos)]
+        limpos = [(i, t) for i, t in limpos if t and not re.search(r"selecione", t, re.I)]
+        for rx in _RX_MOTIVO:
+            for i, t in limpos:
+                if re.search(rx, t, re.I):
+                    return i, t
+        return limpos[0] if limpos else (None, None)
+
+    sel = painel.locator("select:visible")
+    if sel.count():
+        ops = sel.first.locator("option")
+        textos = [ops.nth(i).inner_text() for i in range(ops.count())]
+        i, t = melhor(textos)
+        if i is None:
+            raise RoboErro(f"item {k + 1}: o Bling pediu o motivo para ignorar e a lista veio vazia (foto: {_foto(page, f'{numero}_conc_item{k + 1}_motivo')})")
+        sel.first.select_option(index=i)
+        return t
+    gatilho = painel.get_by_text("Selecione uma opção", exact=False).last
+    try:
+        gatilho.click(timeout=10000)
+    except PWTimeout:
+        raise RoboErro(f"item {k + 1}: não achei onde escolher o motivo para ignorar (foto: {_foto(page, f'{numero}_conc_item{k + 1}_motivo')})")
+    ops = page.locator("ul.Dropdown:visible li.Dropdown-item, [role='option']:visible, [role='listbox']:visible li")
+    try:
+        ops.first.wait_for(state="visible", timeout=10000)
+    except PWTimeout:
+        raise RoboErro(f"item {k + 1}: abri o motivo para ignorar e não apareceu opção (foto: {_foto(page, f'{numero}_conc_item{k + 1}_motivo')})")
+    textos = [ops.nth(i).inner_text(timeout=3000) for i in range(min(ops.count(), 20))]
+    i, t = melhor(textos)
+    if i is None:
+        raise RoboErro(f"item {k + 1}: as opções de motivo vieram vazias (foto: {_foto(page, f'{numero}_conc_item{k + 1}_motivo')})")
+    ops.nth(i).click(timeout=10000)
+    page.wait_for_timeout(600)
+    return t
+
+
 def _ligar_sku(page, card, sku, k, numero, passo=print, max_opcoes=10):
     """Card "Novo produto" -> produto do SKU do WMS. A busca "Pesquisar produtos no sistema" acha por código E por nome, e a
     lista só mostra o nome: digitando "105" a 1ª opção era "Combo2 Toner ... Hp 105a" (NF 301 MedicalD, doppler 105, 11/12).
@@ -620,14 +666,19 @@ def conciliar_pedido(numero: str, pc_numero: str, valor: float | None = None, n_
                                 return r ? !!r.checked : /active|selected|checked/.test(l.className); }""")
                             if marcado:
                                 break
+                        page.wait_for_timeout(800)
+                        motivo = _motivo_ignorar(page, painel, k, numero)       # 16/12: o Bling exige o motivo
                         como = _clicar(page, "#btn-salvar-pedido-compra", "salvar_pedido", numero)
                         try:
                             painel.wait_for(state="hidden", timeout=30000)
                         except PWTimeout:
-                            raise RoboErro(f"item {k + 1} (não é produto): o Bling não fechou o painel depois de 'Ignorar conciliação' + Salvar "
-                                           f"({como}) (foto: {_foto(page, f'{numero}_conc_item{k + 1}_ignorar')})")
+                            alerta = page.locator("button:visible", has_text=re.compile(r"^\s*Ok\s*$", re.I))
+                            if alerta.count():
+                                alerta.first.click(timeout=5000)
+                            raise RoboErro(f"item {k + 1} (não é produto): o Bling não fechou o painel depois de 'Ignorar conciliação' "
+                                           f"(motivo '{motivo}') + Salvar ({como}) (foto: {_foto(page, f'{numero}_conc_item{k + 1}_ignorar')})")
                         page.wait_for_timeout(600)
-                        passo(f"item {k + 1}: não é produto (marcado no WMS): 'Ignorar conciliação' no Bling")
+                        passo(f"item {k + 1}: não é produto (marcado no WMS): 'Ignorar conciliação' no Bling, motivo '{motivo}'")
                         continue
                     txt_card = card.inner_text(timeout=5000)
                     # 16/12 (MedicalD NF 1476, pedido 965): o Bling liga o item da nota a um produto pelo vínculo antigo do
